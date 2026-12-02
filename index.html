@@ -84,6 +84,18 @@
   <label class="check-row"><input type="checkbox" id="consentAgreeCheck"/> 我已閱讀並同意上述文件</label>
   <div class="modal-actions"><button class="btn primary" id="consentAcceptBtn" type="button">同意並繼續</button></div>
 </div></div>
+
+<div class="modal" id="operationsGuideModal"><div class="modal-panel">
+  <div class="modal-head">
+    <h3>操作指引</h3>
+    <button class="icon-btn" data-close="operationsGuideModal" type="button" aria-label="關閉視窗">×</button>
+  </div>
+  <div class="form-field">
+    <label for="operationsGuideInput">搜尋接送作業</label>
+    <input id="operationsGuideInput" type="search" placeholder="例如 分段載送、排車" autocomplete="off">
+  </div>
+  <div class="list" id="operationsGuideResults" aria-live="polite"></div>
+</div></div>
 <div class="modal" id="registerRequesterModal"><div class="modal-panel small">
   <div class="modal-head"><h3>新增帳號</h3><button class="icon-btn" data-close="registerRequesterModal" type="button" aria-label="關閉視窗">×</button></div>
   

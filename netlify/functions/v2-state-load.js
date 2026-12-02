@@ -25,6 +25,59 @@ const { consentStatus, retentionYears } = require('./_consent');
 
 const MAX_ROWS = 5000;
 
+async function loadDriverWorkspace(client, userId, { organizationId, date }) {
+  const scopeDate = new Date(`${date}T00:00:00Z`);
+  if (typeof organizationId !== 'string' || !organizationId || organizationId.length > 180
+      || typeof date !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(date)
+      || Number.isNaN(scopeDate.getTime()) || scopeDate.toISOString().slice(0, 10) !== date) {
+    throw auth.authError('VALIDATION_ERROR', '請選擇有效的機構與營運日');
+  }
+  const { rows: [access] } = await client.query(
+    "select app.has_role_in($1, array['driver']) as allowed", [organizationId]);
+  if (!access.allowed) throw auth.authError('FORBIDDEN', '無權讀取該機構的司機工作台');
+
+  const { rows: drivers } = await client.query(
+    `select id, user_id, organization_id, fleet_id, duty_status, service_area
+       from drivers where user_id = $1 and organization_id = $2 and active order by id`, [userId, organizationId]);
+  const { rows: trips } = await client.query(
+    `select id, driver_id, vehicle_id, data, version, revision, updated_at
+       from trips
+      where organization_id = $1 and driver_id = any($2::text[])
+        and not deleted and data->>'date' = $3
+      order by planned_start_at, id`, [organizationId, drivers.map(driver => driver.id), date]);
+
+  const { rows: related } = await client.query(
+    `select collection, id, trip_id, data, version, updated_at
+       from app_state
+      where organization_id = $1 and not deleted
+        and ((collection in ('tripEvents', 'issues') and trip_id = any($2::text[]))
+          or (collection = 'vehicles' and id = any($3::text[])))`,
+    [organizationId, trips.map(trip => trip.id), [...new Set(trips.map(trip => trip.vehicle_id).filter(Boolean))]]);
+  const collections = {
+    drivers: drivers.map(driver => ({
+      id: driver.id, userId: driver.user_id, organizationId,
+      fleetId: driver.fleet_id || null, status: driver.duty_status || 'off_duty',
+      dutyStatus: driver.duty_status || 'off_duty', serviceArea: driver.service_area || '', active: true
+    })),
+    trips: trips.map(trip => ({
+      ...trip.data, id: trip.id, organizationId, driverId: trip.driver_id, vehicleId: trip.vehicle_id,
+      version: trip.version, revision: trip.revision, updatedAt: trip.updated_at
+    })),
+    tripEvents: [], issues: [], vehicles: []
+  };
+  for (const row of related) {
+    const data = row.collection === 'vehicles' ? { plate: row.data?.plate || '' } : { ...row.data, tripId: row.trip_id };
+    collections[row.collection].push({ ...data, id: row.id, organizationId, version: row.version, updatedAt: row.updated_at });
+  }
+  return {
+    driverWorkspace: { organizationId, date },
+    collections,
+    consent: await consentStatus(client),
+    counts: Object.fromEntries(Object.entries(collections).map(([name, records]) => [name, records.length])),
+    loadedAt: new Date().toISOString()
+  };
+}
+
 exports.handler = async (event) => {
   if (event.httpMethod !== 'GET') {
     return json(405, { ok: false, error: { code: 'METHOD_NOT_ALLOWED', message: 'Method not allowed' } });
@@ -34,6 +87,8 @@ exports.handler = async (event) => {
 
     const data = await withUser(claims.userId, async (client) => {
       await session.assertSessionActive(client, claims);
+      const query = event.queryStringParameters || {};
+      if (query.workspace === 'driver') return loadDriverWorkspace(client, claims.userId, query);
 
       const collections = {};
       const push = (name, record) => {
