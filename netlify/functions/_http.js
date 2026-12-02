@@ -51,7 +51,7 @@ function handleError(error) {
   const code = error?.code || 'FUNCTION_ERROR';
   const userStatus = code === 'INVALID_CREDENTIALS' ? 401
     : code === 'LOGIN_RATE_LIMITED' ? 429
-    : code === 'FORBIDDEN' || code === 'COLLECTION_FORBIDDEN' || code === 'TABLE_FORBIDDEN' || code === 'CONSENT_REQUIRED' ? 403
+    : code === 'FORBIDDEN' || code === 'MFA_REQUIRED' || code === 'COLLECTION_FORBIDDEN' || code === 'TABLE_FORBIDDEN' || code === 'CONSENT_REQUIRED' ? 403
     : code === 'BOOKING_CONFLICT' || code === 'TRIP_CONFLICT' || code === 'IDENTITY_IN_USE' ? 409
     : code === 'SESSION_INVALID' || code === 'SESSION_EXPIRED' || code === 'SESSION_REQUIRED' || code === 'BIND_EXPIRED' ? 401
     : code === 'OAUTH_FAILED' ? 400

@@ -46,12 +46,14 @@
           <div class="form-field captcha-input-field"><label for="loginCaptchaInput">請輸入上方數字</label><input id="loginCaptchaInput" inputmode="numeric" autocomplete="off" maxlength="4" placeholder="4 位數字" /></div>
         </div>
       </div>
+      <label class="check-row"><input id="sharedDeviceInput" type="checkbox" /> 這是共用裝置，登出時清除本機預約草稿</label>
       <button class="btn primary block" id="loginBtn" type="submit">登入</button>
       <div class="login-divider" id="loginSocialDivider"><span>或</span></div>
       <button class="btn outline block social-login-btn" id="oauthGoogleBtn" type="button">使用 Google 登入</button>
       <button class="btn outline block social-login-btn hidden" id="oauthFacebookBtn" type="button">使用 Facebook 登入</button>
     </form>
-    <div class="login-register"><button class="btn outline sm login-help" id="openRegisterBtn" type="button">建立帳號</button></div>
+    <p class="login-entry-note">司機、調度員請使用機構提供的帳號。</p>
+    <div class="login-register"><span>首次預約？</span> <button class="btn outline sm login-help" id="openRegisterBtn" type="button">建立帳號</button></div>
     <div class="login-legal"><a href="legal/terms.html" target="_blank" rel="noopener">服務條款</a>・<a href="legal/privacy.html" target="_blank" rel="noopener">隱私權政策</a></div>
     <div id="loginReleaseVersion" class="app-version-note">版本 V12.25.81｜正式版</div>
   </div>
@@ -566,6 +568,19 @@
 </div>
 <div class="modal" id="identityContextModal"><div class="modal-panel small"><div class="modal-head"><div><h3>目前身分</h3></div><button class="icon-btn" data-close="identityContextModal" type="button" aria-label="關閉視窗">×</button></div><div class="identity-context-list" id="identityContextList"></div></div></div>
 
+
+<div class="modal" id="totpModal"><div class="modal-panel small">
+  <div class="modal-head"><h3>雙因素驗證</h3><button class="icon-btn" data-close="totpModal" type="button" aria-label="關閉視窗">×</button></div>
+  <p id="totpStatus" role="status"></p>
+  <button type="button" class="btn outline hidden" id="totpEnrollBtn">設定驗證器</button>
+  <p id="totpSetup" class="hidden">在驗證器 App 手動新增時間型帳號，輸入設定金鑰 <code id="totpSecret"></code></p>
+  <form id="totpForm" class="form-grid hidden">
+    <label for="totpFactor">驗證器</label><select id="totpFactor"></select>
+    <label for="totpCode">六位數驗證碼</label>
+    <input id="totpCode" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6" required />
+    <button type="submit" class="btn primary" id="totpVerifyBtn">驗證</button>
+  </form>
+</div></div>
 
 <script src="js/monitoring.js"></script>
 <script src="js/lifecycle.js"></script>

@@ -53,6 +53,7 @@ exports.handler = async (event) => {
       const target = (await client.query(
         'select phone_e164, scope from app.password_reset_target($1)', [targetUserId])).rows[0];
       if (!target) throw auth.authError('FORBIDDEN', '沒有權限重設這個帳號的密碼');
+      session.requireSensitiveMfa(claims);
 
       await session.revokeSessions(client, targetUserId);
       if (target.phone_e164) {

@@ -19,7 +19,11 @@ const fakeClient = {
 };
 const stubs = {
   './_db': { withUser: (_u, fn) => fn(fakeClient), translateDbError: (e) => e },
-  './_session': { requireSession: async () => ({ userId: 'USR-1' }), assertSessionActive: async () => {} }
+  './_session': {
+    ...require(path.join(FN, '_session.js')),
+    requireSession: async () => ({ userId: 'USR-1', authUserId: 'USR-1', aal: 'aal2' }),
+    assertSessionActive: async () => {}
+  }
 };
 const origLoad = Module._load;
 Module._load = function (request, parent, ...rest) {

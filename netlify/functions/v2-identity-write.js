@@ -130,6 +130,7 @@ exports.handler = async (event) => {
 
     const data = await withUser(claims.userId, async (client) => {
       await session.assertSessionActive(client, claims);
+      if (changes.some(change => change?.collection === 'memberships')) session.requireSensitiveMfa(claims);
 
       const results = [];
       for (const change of changes) {

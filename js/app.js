@@ -4792,6 +4792,10 @@ async function apiFetch(url,init={}){
     let code='';try{code=(await response.clone().json())?.error?.code||'';}catch(_){}
     if(code==='SESSION_EXPIRED'&&await refreshBackendSession())response=await fetch(url,options);
   }
+  if(response.status===403&&url!=='/api/v2/totp'){
+    const result=await response.clone().json().catch(()=>null);
+    if(result?.error?.code==='MFA_REQUIRED')void openTotpModal();
+  }
   return response;
 }
 window.apiFetch=apiFetch;
@@ -5141,7 +5145,10 @@ function offerCompletedStepUndo(tripId,stepId,stepName){
   showUndoSnackbar(`已完成「${stepName||'目前步驟'}」`,async()=>{const current=Trip.get(tripId);if(!current){showToast('找不到行程');return;}const key=Trip.mutationKey('undo_step',tripId,stepId,current.revision);const r=await Trip.withMutationLock(tripId,()=>Trip.undoLastStep(tripId,actorUserId,{expectedRevision:current.revision,expectedStepId:stepId,idempotencyKey:key}));if(!r.ok){showToast(r.error);render();return;}render();showToast(r.duplicate?'相同復原操作已處理':'已復原上一個完成步驟');});
 }
 function openModal(id){ $(id)?.classList.add('open'); }
-function closeModal(id){ $(id)?.classList.remove('open'); }
+function closeModal(id){
+  $(id)?.classList.remove('open');
+  if(id==='totpModal')clearTotpForm();
+}
 function updateSyncUI(){ const online=navigator.onLine,pending=Trip?.offlineQueue?.()?.length||0,badge=$('onlineBadge'); if(badge){ badge.className=`pill ${online?'green':'yellow'}`; badge.textContent=online?(pending?`線上・${pending}待同步`:'線上'):(pending?`離線・${pending}待同步`:'離線執行'); } }
 function currentOrg(){ return Identity.currentOrganization()||Organization.get(orgId()); }
 function renderOrganizationSwitcher(){
@@ -5157,7 +5164,7 @@ function applyIdentityContext(){
   if(!Identity.isSuperAdmin()&&(!membership||!Identity.isActiveMembership(membership))) return false;
   $('sideUserName').textContent=user.name||'使用者';
   $('sideRoleText').textContent=ROLE_LABELS[currentRole]||currentRole||'角色';
-  $('roleBadge').textContent=ROLE_LABELS[currentRole]||currentRole||'';
+  $('roleBadge').textContent=mobileIdentityLabel();
   renderOrganizationSwitcher();
   renderMobileIdentityContext();
   return true;
@@ -5385,7 +5392,7 @@ async function login(){
     if(!$('loginScreen').classList.contains('hidden'))renderLoginSecurityState();
   }
 }
-async function logout(){ const actor=authoritativeCurrentActor_();let flushed={ok:true};try{flushed=await store.flushAuthoritative?.()||{ok:true};}catch(error){flushed={ok:false,error};}if(!flushed.ok&&actor)authoritativeDiscardActorQueue_(actor);Identity.logout();clearProductionSensitiveCache_();clearInterval(clockTimer);clearInterval(bookingExpiryTimer);document.body.classList.remove('driver-mode');$('appShell').classList.add('hidden');$('loginScreen').classList.remove('hidden');if(!flushed.ok)showToast('尚未由伺服器確認的異動已丟棄，避免未同步資料殘留在此裝置');}
+async function logout(){ const actor=authoritativeCurrentActor_();let flushed={ok:true};try{flushed=await store.flushAuthoritative?.()||{ok:true};}catch(error){flushed={ok:false,error};}if(!flushed.ok&&actor)authoritativeDiscardActorQueue_(actor);clearSharedDeviceDrafts();closeModal('totpModal');Identity.logout();clearProductionSensitiveCache_();clearInterval(clockTimer);clearInterval(bookingExpiryTimer);document.body.classList.remove('driver-mode');$('appShell').classList.add('hidden');$('loginScreen').classList.remove('hidden');if(!flushed.ok)showToast('尚未由伺服器確認的異動已丟棄，避免未同步資料殘留在此裝置');}
 function setupApp(){
   if(!applyIdentityContext()){ logout(); return; }
   lastRenderedDriverReadContext=null;
@@ -5651,10 +5658,22 @@ function bookingServiceOrgName(booking){ return Organization.get(booking?.organi
 const REQUESTER_BOOKING_DRAFT_PREFIX='careRideRequesterBookingDraftV2';
 const REQUESTER_BOOKING_DRAFT_MAX_AGE=30*24*60*60*1000;
 const RequesterDraftStore=createSafeStorage('localStorage',{retryWrites:true});
+const SharedDeviceDraftStore=createSafeStorage('sessionStorage',{retryWrites:true});
+const SHARED_DEVICE_KEY='careRideSharedDevice';
+function isSharedDevice(){return SessionStore.getItem(SHARED_DEVICE_KEY)==='1';}
+function requesterDraftStore(){return isSharedDevice()?SharedDeviceDraftStore:RequesterDraftStore;}
+function clearSharedDeviceDrafts(){
+  if(!isSharedDevice())return;
+  const key=requesterDraftKey();
+  if(!key)return;
+  SharedDeviceDraftStore.removeItem(key);
+  RequesterDraftStore.removeItem(key);
+  requesterRecipientChoice='';
+}
 function requesterDraftKey(){ const userId=Identity.currentUser()?.id||''; return userId?`${REQUESTER_BOOKING_DRAFT_PREFIX}:${userId}`:''; }
 function loadRequesterDraft(){
   const key=requesterDraftKey();if(!key)return null;
-  try{const raw=RequesterDraftStore.getItem(key);if(!raw)return null;const d=JSON.parse(raw);if(!d||typeof d!=='object')return null;const age=Date.now()-new Date(d.updatedAt||0).getTime();if(Number.isFinite(age)&&age>REQUESTER_BOOKING_DRAFT_MAX_AGE){RequesterDraftStore.removeItem(key);return null;}return d;}catch(e){return null;}
+  try{const raw=requesterDraftStore().getItem(key);if(!raw)return null;const d=JSON.parse(raw);if(!d||typeof d!=='object')return null;const age=Date.now()-new Date(d.updatedAt||0).getTime();if(Number.isFinite(age)&&age>REQUESTER_BOOKING_DRAFT_MAX_AGE){requesterDraftStore().removeItem(key);return null;}return d;}catch(e){return null;}
 }
 function requesterDraftMeaningful(d){
   if(!d)return false;
@@ -5666,26 +5685,27 @@ function collectRequesterDraftFromDom(){
   return {step:Math.max(1,Math.min(4,Number(requesterWizardStep)||1)),recipientId:requesterRecipientChoice||null,pickupAddress:get('rqPickup').trim(),pickupAccessNote:get('rqPickupAccessNote').trim(),destination:get('rqDestination').trim(),destinationAccessNote:get('rqDestinationAccessNote').trim(),pickupDate:get('rqDate'),pickupTime:get('rqTime'),tripType:get('rqTripType')||'單程',returnDate:get('rqReturnDate'),returnTime:get('rqReturnTime'),aidNeed:get('rqAidNeed'),companions:get('rqCompanions'),specialNeed:get('rqSpecialNeed').trim(),poolingConsent:get('rqPoolingConsent')||'no',splitLegConsent:$('rqSplitLegConsent')?.checked!==false,note:get('rqNote').trim(),updatedAt:nowISO()};
 }
 function persistRequesterDraft(key,draft){
-  return !!key&&RequesterDraftStore.setItem(key,JSON.stringify(draft));
+  return !!key&&requesterDraftStore().setItem(key,JSON.stringify(draft));
 }
 function saveRequesterDraftFromDom(){
   const draft=collectRequesterDraftFromDom(),key=requesterDraftKey();
   if(!draft||!key)return;
   if(requesterDraftMeaningful(draft))persistRequesterDraft(key,draft);
-  else RequesterDraftStore.removeItem(key);
+  else requesterDraftStore().removeItem(key);
 }
 function ensureRequesterDraftSaved(draft){
   const key=requesterDraftKey();
   if(!key)return false;
   // RequesterDraftStore can return an in-memory copy after a failed write.
   try{
-    const saved=JSON.parse(window.localStorage.getItem(key));
+    const storage=isSharedDevice()?window.sessionStorage:window.localStorage;
+    const saved=JSON.parse(storage.getItem(key));
     if(saved&&Date.now()-Date.parse(saved.updatedAt)<=REQUESTER_BOOKING_DRAFT_MAX_AGE
         &&Object.keys(draft).every(field=>field==='updatedAt'||saved[field]===draft[field]))return true;
   }catch{}
   return persistRequesterDraft(key,draft);
 }
-function clearRequesterDraft(){const key=requesterDraftKey();if(key)RequesterDraftStore.removeItem(key);requesterRecipientChoice='';}
+function clearRequesterDraft(){const key=requesterDraftKey();if(key)requesterDraftStore().removeItem(key);requesterRecipientChoice='';}
 function requesterDraftSummary(d){
   if(!d)return '';
   const route=[d.pickupAddress||'尚未填上車地址',d.destination||'尚未填目的地'].join(' → '),time=[d.pickupDate||'日期未填',d.pickupTime||'時間未填'].join(' ');
@@ -5698,6 +5718,7 @@ const NOTIFICATION_LABELS=Object.freeze({
   booking_primary_changed:'你的預約改由其他接送機構承接',
   booking_leg_unclaimed:'你的預約有一段沒有機構承接',leg_unclaimed:'退回需求池的那一段沒有機構承接',leg_partner_promoted:'你們已升格為這筆預約的承接機構',leg_partner_removed:'你負責的那一段已不再由你們載送',
   booking_needs_changed:'需求者修改了服務需求',booking_cancelled_ops:'需求者取消了預約',
+  issue_ack_overdue:'有行程異常逾時未接手',
   trip_completed:'接送已完成',trip_assigned:'你有新的指派行程',trip_unassigned:'行程已改派給其他司機',trip_cancelled:'行程已取消'
 });
 function notificationText(n){
@@ -5708,9 +5729,10 @@ function notificationText(n){
   return `${label}${extra}${when}`;
 }
 function requesterNotificationsCard(){
-  const rows=Notification.forUser(Identity.currentUser()?.id).slice(0,5);
+  const rows=Notification.forUser(Identity.currentUser()?.id)
+    .filter(n=>n.template!=='issue_ack_overdue'||n.organizationId===orgId()).slice(0,5);
   if(!rows.length)return '';
-  return `<section class="card" id="requesterNotificationsCard"><div class="card-head"><div><h3>最新通知</h3></div></div>${rows.map(n=>`<div class="list-item"><div class="list-item-head"><div><h4>${escapeHTML(notificationText(n))}</h4><p class="muted small">${escapeHTML(n.createdAt?formatDateTime(n.createdAt):'')}</p></div></div></div>`).join('')}</section>`;
+  return `<section class="card" id="requesterNotificationsCard"><div class="card-head"><div><h3>最新通知</h3></div></div>${rows.map(n=>`<div class="list-item"><div class="list-item-head"><div><h4>${escapeHTML(notificationText(n))}</h4><p class="muted small">${escapeHTML(n.createdAt?formatDateTime(n.createdAt):'')}</p></div>${n.template==='issue_ack_overdue'&&canView('dispatch-issues')?issueTodoButton(n.payload?.issueId):''}</div></div>`).join('')}</section>`;
 }
 function requesterDraftHomeCard(){
   const d=loadRequesterDraft();if(!requesterDraftMeaningful(d))return '';
@@ -6008,11 +6030,70 @@ function accountView(){
   if(!u)return body;
   const contact=supportContactHtml(),supportCard=contact?`<section class="card" id="supportContactCard"><div class="card-head"><h3>聯絡客服</h3></div>${contact}</section>`:'';
   return body+(['owner','dispatcher'].includes(role())?ltcContractsAccountCard_():'')+loginMethodsCard_()+systemReportAccountCard()+(Identity.isSuperAdmin()?'':orgApplicationCard()+deletionRequestCard())+supportCard
+    +(Identity.isSuperAdmin()||Identity.availableOrganizations().some(({membership})=>membership?.role==='owner')
+      ?'<button type="button" class="btn outline block" id="openTotpBtn">雙因素驗證</button>':'')
     +`<button type="button" class="btn outline block" id="openOperationsGuideBtn" aria-haspopup="dialog">操作指引</button>${appVersionNote()}<button type="button" class="btn outline block account-logout-btn">登出</button>`;
 }
-async function openOperationsGuide(){
+let totpModalVersion=0;
+function clearTotpForm(){
+  totpModalVersion++;
+  $('totpSecret').textContent='';
+  $('totpCode').value='';
+  $('totpFactor').replaceChildren();
+  $('totpForm').classList.add('hidden');
+  $('totpSetup').classList.add('hidden');
+  $('totpEnrollBtn').classList.add('hidden');
+  $('totpStatus').textContent='';
+}
+async function openTotpModal(){
+  if($('totpModal').classList.contains('open'))return;
+  clearTotpForm();
+  const version=totpModalVersion;
+  $('totpStatus').textContent='正在確認驗證狀態…';
+  openModal('totpModal');
+  try{
+    const {data}=await backendJsonPost('/api/v2/totp',{action:'status'});
+    if(version!==totpModalVersion)return;
+    $('totpStatus').textContent=data.verified?'這個工作階段已完成雙因素驗證。':data.factors.length?'輸入驗證器 App 目前顯示的六位數驗證碼。':'請先設定驗證器，再進行敏感操作。';
+    if(data.factors.length&&!data.verified)showTotpFactors(data.factors);
+    if(!data.factors.length)$('totpEnrollBtn').classList.remove('hidden');
+  }catch(error){if(version===totpModalVersion)$('totpStatus').textContent=error.message;}
+}
+function showTotpFactors(factors){
+  $('totpFactor').replaceChildren(...factors.map(f=>new Option(f.label,f.id)));
+  $('totpForm').classList.remove('hidden');
+}
+async function enrollTotp(){
+  const button=$('totpEnrollBtn'),version=totpModalVersion;
+  if(button.disabled)return;
+  setButtonBusy(button,true,'設定中…');
+  try{
+    const {data}=await backendJsonPost('/api/v2/totp',{action:'enroll'});
+    if(version!==totpModalVersion)return;
+    $('totpSecret').textContent=data.secret;
+    $('totpSetup').classList.remove('hidden');
+    button.classList.add('hidden');
+    showTotpFactors([{id:data.factorId,label:'新驗證器'}]);
+  }catch(error){if(version===totpModalVersion)$('totpStatus').textContent=error.message;}
+  finally{setButtonBusy(button,false);}
+}
+async function verifyTotp(event){
+  event.preventDefault();
+  const button=$('totpVerifyBtn'),version=totpModalVersion;
+  if(button.disabled)return;
+  setButtonBusy(button,true,'驗證中…');
+  try{
+    await backendJsonPost('/api/v2/totp',{action:'verify',factorId:$('totpFactor').value,code:$('totpCode').value.trim()});
+    if(version===totpModalVersion){
+      closeModal('totpModal');
+      showToast('雙因素驗證完成，請重新執行原本的操作');
+    }
+  }catch(error){if(version===totpModalVersion)$('totpStatus').textContent=error.message;}
+  finally{setButtonBusy(button,false);}
+}
+async function openOperationsGuide(topic=''){
   const input=$('operationsGuideInput'),results=$('operationsGuideResults');
-  input.value='';
+  input.value=topic;
   results.textContent='正在載入操作指引…';
   openModal('operationsGuideModal');
   try{
@@ -6113,12 +6194,40 @@ function renderSchedulingWorkspace(date=selectedTripDate,rows=null){
   const actorUserId=Identity.currentUser()?.id,schedulingRows=rows||bookingSchedulingRows(date),syncDetails=store.state.integration.lastSyncDetails||[];
   return `<section class="card"><div class="card-head"><div><h3>待排預約</h3></div><span class="pill blue">${schedulingRows.length} 筆</span></div>
     ${syncDetails.length?`<div class="feasibility-box blocked" style="margin-top:10px"><div class="feasibility-title">同步有問題</div>${syncDetails.slice(0,6).map(x=>`• ${escapeHTML(x)}`).join('<br>')}</div>`:''}
-  <div class="list">${schedulingRows.map(b=>{const state=Booking.stateOf(b),view=Booking.dispatchView(b);return `<div class="list-item"><div class="list-item-head"><div><h4>${escapeHTML(b.name)}｜${escapeHTML(view?.pickupDate||b.pickupDate)} ${escapeHTML(view?.pickupTime||b.pickupTime)}</h4><p>${formatPhone(b.phone)}・${escapeHTML(view?.activeLegLabel||bookingNextLegLabel(b))}${bookingContactText(b)?`<br>${escapeHTML(bookingContactText(b))}`:''}<br>${escapeHTML(view?.pickupAddress||b.pickupAddress)} → ${escapeHTML(view?.destination||b.destination)}</p></div>${bookingStatusPill(b.status)}</div><div class="address" style="margin-top:10px">${bookingLegSummary(b)}<br>需求：${escapeHTML(Booking.needsText(b))}<br><span class="dispatch-benefit">${escapeHTML(Booking.commercialSummary(b))}</span>${b.benefitView||b.legBenefitViews?`<br>${bookingBenefitBlock(b,{forOps:true})}`:''}</div>${['claimed','partially_scheduled'].includes(state)?renderRecommendation(view):''}<div class="item-actions">${b.partnerView?`<span class="muted small">承接機構：${escapeHTML(b.primaryOrganizationName||'')}${b.primaryOrganizationPhone?`・${escapeHTML(b.primaryOrganizationPhone)}`:''}</span>`:''}${['claimed','partially_scheduled'].includes(state)&&Identity.can('booking.schedule')&&Booking.nextPendingLeg(b)?`<button type="button" class="btn primary sm booking-create-trip-btn" data-booking="${b.id}">建立${escapeHTML(bookingNextLegLabel(b))}行程</button>`:''}${Identity.can('booking.release')?bookingLegPoolButtons(b):''}${state==='claimed'&&!b.partnerView&&LIFECYCLE.wholeReleaseBlockedReason(b)&&(Identity.can('booking.release')||Identity.can('booking.reject'))?`<span class="muted small">${escapeHTML(LIFECYCLE.wholeReleaseBlockedReason(b))}</span>`:''}${state==='claimed'&&!b.partnerView&&!LIFECYCLE.wholeReleaseBlockedReason(b)&&Identity.can('booking.release')?`<button type="button" class="btn warning sm booking-release-btn" data-booking="${b.id}">放棄接案</button>`:''}${state==='claimed'&&!b.partnerView&&!LIFECYCLE.wholeReleaseBlockedReason(b)&&Identity.can('booking.reject')?`<button type="button" class="btn outline sm booking-reject-btn" data-booking="${b.id}">婉拒</button>`:''}${Booking.canReadEvents(b.id,actorUserId)?`<button type="button" class="btn outline sm booking-history-btn" data-booking="${b.id}">異動紀錄</button>`:''}</div></div>`;}).join('')||'<div class="empty">這一天沒有待排預約</div>'}</div></section>${schedulingRows.length?renderOptimizer(date,schedulingRows.length):''}`;
+  <div class="list">${schedulingRows.map(b=>{const state=Booking.stateOf(b),view=Booking.dispatchView(b);return `<div class="list-item" tabindex="-1" data-scheduling-booking="${escapeHTML(b.id)}"><div class="list-item-head"><div><h4>${escapeHTML(b.name)}｜${escapeHTML(view?.pickupDate||b.pickupDate)} ${escapeHTML(view?.pickupTime||b.pickupTime)}</h4><p>${formatPhone(b.phone)}・${escapeHTML(view?.activeLegLabel||bookingNextLegLabel(b))}${bookingContactText(b)?`<br>${escapeHTML(bookingContactText(b))}`:''}<br>${escapeHTML(view?.pickupAddress||b.pickupAddress)} → ${escapeHTML(view?.destination||b.destination)}</p></div>${bookingStatusPill(b.status)}</div><div class="address" style="margin-top:10px">${bookingLegSummary(b)}<br>需求：${escapeHTML(Booking.needsText(b))}<br><span class="dispatch-benefit">${escapeHTML(Booking.commercialSummary(b))}</span>${b.benefitView||b.legBenefitViews?`<br>${bookingBenefitBlock(b,{forOps:true})}`:''}</div>${['claimed','partially_scheduled'].includes(state)?renderRecommendation(view):''}<div class="item-actions">${b.partnerView?`<span class="muted small">承接機構：${escapeHTML(b.primaryOrganizationName||'')}${b.primaryOrganizationPhone?`・${escapeHTML(b.primaryOrganizationPhone)}`:''}</span>`:''}${['claimed','partially_scheduled'].includes(state)&&Identity.can('booking.schedule')&&Booking.nextPendingLeg(b)?`<button type="button" class="btn primary sm booking-create-trip-btn" data-booking="${b.id}">建立${escapeHTML(bookingNextLegLabel(b))}行程</button>`:''}${Identity.can('booking.release')?bookingLegPoolButtons(b):''}${state==='claimed'&&!b.partnerView&&LIFECYCLE.wholeReleaseBlockedReason(b)&&(Identity.can('booking.release')||Identity.can('booking.reject'))?`<span class="muted small">${escapeHTML(LIFECYCLE.wholeReleaseBlockedReason(b))}</span>`:''}${state==='claimed'&&!b.partnerView&&!LIFECYCLE.wholeReleaseBlockedReason(b)&&Identity.can('booking.release')?`<button type="button" class="btn warning sm booking-release-btn" data-booking="${b.id}">放棄接案</button>`:''}${state==='claimed'&&!b.partnerView&&!LIFECYCLE.wholeReleaseBlockedReason(b)&&Identity.can('booking.reject')?`<button type="button" class="btn outline sm booking-reject-btn" data-booking="${b.id}">婉拒</button>`:''}${Booking.canReadEvents(b.id,actorUserId)?`<button type="button" class="btn outline sm booking-history-btn" data-booking="${b.id}">異動紀錄</button>`:''}</div></div>`;}).join('')||'<div class="empty">這一天沒有待排預約</div>'}</div></section>${schedulingRows.length?renderOptimizer(date,schedulingRows.length):''}`;
+}
+function issueTodoButton(issueId){
+  return issueId?`<button type="button" class="btn outline sm dispatch-issue-link" data-id="${escapeHTML(issueId)}">查看異常</button>`:'';
+}
+function renderDispatchTodos(date,bookings){
+  const actor=Identity.currentUser()?.id;
+  const issues=canView('dispatch-issues')?Trip.issues(orgId()).flatMap(issue=>{
+    const trip=Trip.get(issue.tripId);
+    if(!trip||issue.status==='resolved'||!issue.requiresDispatch)return [];
+    const sla=Trip.issueSlaState(issue);
+    const overdue=issue.status==='open'&&sla.breached;
+    const handler=issue.handlingBy||issue.acknowledgedBy;
+    if(!overdue&&trip.date!==date)return [];
+    if(issue.status!=='open'&&handler!==actor)return [];
+    return [{issue,trip,sla,overdue,handler}];
+  }).sort((a,b)=>Number(b.overdue)-Number(a.overdue)||(a.sla.dueAt||'~').localeCompare(b.sla.dueAt||'~')):[];
+  const issueRows=issues.map(({issue,trip,sla,overdue,handler})=>{
+    const assignee=handler?store.state.users.find(user=>user.id===handler)?.name||'已指派':'待調度接手';
+    const due=sla.dueAt?formatDateTime(sla.dueAt):'未設定';
+    const next=issue.status==='open'?'接手異常':issue.status==='acknowledged'?'開始處理':'完成處理並結案';
+    return `<div class="list-item"><div class="list-item-head"><div><h4>${escapeHTML(issue.type)}・${escapeHTML(trip.code)}</h4><p>${escapeHTML(assignee)}・接手期限 ${escapeHTML(due)}・下一步 ${next}</p></div><div class="item-actions">${overdue?'<span class="pill red">逾時未接手</span>':''}${issueTodoButton(issue.id)}</div></div></div>`;
+  });
+  const bookingRows=bookings.map(booking=>{
+    const view=Booking.dispatchView(booking);
+    return `<div class="list-item"><div class="list-item-head"><div><h4>待排預約・${escapeHTML(booking.name)}</h4><p>調度團隊・預約時間 ${escapeHTML(view?.pickupTime||booking.pickupTime||'未設定')}・下一步 確認車輛與司機</p></div><button type="button" class="btn outline sm dispatch-booking-link" data-id="${escapeHTML(booking.id)}">查看預約</button></div></div>`;
+  });
+  return `<section class="card" id="dispatchTodos"><div class="card-head"><h3>待我處理</h3><span class="pill blue">${issueRows.length+bookingRows.length} 筆</span></div><div class="list">${[...issueRows,...bookingRows].join('')||'<div class="empty">目前沒有待辦</div>'}</div></section>`;
 }
 function dispatchHome(){
   const operationDate=selectedTripDate||preferredOperationalDate(),bookings=bookingSchedulingRows(operationDate),trips=Trip.list(orgId(),operationDate),issues=Trip.issues(orgId()).filter(i=>i.status!=='resolved'&&Trip.get(i.tripId)?.date===operationDate),k=Analytics.fleetDaily(orgId(),operationDate);
   return `<div class="page-head"><div><h2>調度台</h2></div><div class="page-actions"><input class="inline-date" id="operationDateInput" type="date" value="${operationDate}">${Identity.can('booking.sync_google')?'<button type="button" class="btn outline" id="syncCustomerBookingsBtn">↻ 重新整理</button>':''}</div></div>
   <div class="metric-grid"><div class="metric"><span>待排預約</span><strong>${bookings.length}</strong></div><div class="metric"><span>行程</span><strong>${trips.length}</strong></div><div class="metric"><span>進行中</span><strong>${trips.filter(t=>t.status==='in_progress').length}</strong></div><div class="metric"><span>未處理異常</span><strong>${issues.length}</strong></div></div>
+  ${renderDispatchTodos(operationDate,bookings)}
   ${requesterNotificationsCard()}
   ${renderSchedulingWorkspace(operationDate,bookings)}
   <section class="card"><div class="card-head"><div><h3>行程</h3></div><button type="button" class="btn outline sm" id="goTripsBtn">全部行程</button></div>${renderCompactTrips(trips)}</section>
@@ -6180,7 +6289,7 @@ function dispatchTrips(){
   const filteredRows=applyDispatchTripFilters(rows);
   return `<div class="page-head"><div><h2>排車／行程</h2></div><div class="page-actions"><input class="inline-date" id="tripDateInput" type="date" value="${selectedTripDate}">${canAssignTripResources()?'<button type="button" class="btn primary" id="openCreateTripBtn">＋ 手動行程</button>':''}</div></div>${renderTripCalendar()}<section class="card"><div class="card-head"><div><h3>${selectedTripDate} 行程紀錄</h3></div></div><div class="daily-summary"><div class="mini-stat"><strong>${st.pending}</strong><span>待排預約</span></div><div class="mini-stat"><strong>${st.trips}</strong><span>正式行程</span></div><div class="mini-stat"><strong>${st.completed}</strong><span>已完成</span></div><div class="mini-stat"><strong>${st.cancelled}</strong><span>已取消</span></div><div class="mini-stat"><strong>${st.activeDrivers}</strong><span>出勤司機</span></div><div class="mini-stat"><strong>${st.issues}</strong><span>異常</span></div></div>${renderDispatchTripFilters(rows)}<div class="table-wrap"><table class="data-table"><thead><tr><th>時間／行程</th><th>乘客與路線</th><th>司機</th><th>車輛</th><th>狀態</th><th>操作</th></tr></thead><tbody id="dispatchTripRows">${renderDispatchTripRows(filteredRows)}</tbody></table></div></section>`;
 }
-function dispatchIssues(){ const now=Date.now(),rows=Trip.issues(orgId()).filter(i=>{const created=new Date(i.createdAt||0).getTime();return !Number.isFinite(created)||created<=now;}).sort((a,b)=>new Date(b.createdAt)-new Date(a.createdAt)); return `<div class="page-head"><div><h2>異常中心</h2></div></div><div class="list">${rows.map(i=>{ const t=Trip.get(i.tripId),d=Organization.driver(i.driverId),canManage=Identity.can('issue.manage'),tripManage=Identity.can('trip.manage'); return `<div class="list-item issue-card ${i.status==='resolved'?'resolved':''}"><div class="list-item-head"><div><h4>${escapeHTML(i.type)}</h4><p>${formatDateTime(i.createdAt)}・${escapeHTML(d?.name||'未知司機')}<br>${escapeHTML(t?.code||'無行程')}｜${escapeHTML(i.note||'無補充')}<br><span class="muted small">${i.acknowledgedAt?`接手 ${formatDateTime(i.acknowledgedAt)}・`:''}${i.handlingAt?`處理 ${formatDateTime(i.handlingAt)}・`:''}${i.resolvedAt?`結案 ${formatDateTime(i.resolvedAt)}`:''}<br>${(()=>{const s=Trip.issueSlaState(i);return `接手服務時限：${escapeHTML(s.label)}・期限 ${i.ackDueAt?formatDateTime(i.ackDueAt):'—'}`;})()}</span>${i.resolutionNote?`<br><strong>結案：</strong>${escapeHTML(i.resolutionNote)}`:''}</p></div><div style="display:grid;gap:6px;justify-items:end"><span class="pill ${Trip.issueStatusClass(i.status)}">${escapeHTML(Trip.issueStatusLabel(i.status))}</span><span class="pill ${Trip.issueSeverityClass(i.severity)}">${escapeHTML(Trip.issueSeverityLabel(i.severity))}</span></div></div><div class="item-actions">${canManage&&i.status==='open'?`<button type="button" class="btn primary sm acknowledge-issue-btn" data-id="${i.id}">接手異常</button>`:''}${canManage&&i.status==='acknowledged'?`<button type="button" class="btn warning sm handling-issue-btn" data-id="${i.id}">開始處理</button>`:''}${tripManage&&i.status==='handling'&&t?.status==='in_progress'?`<button type="button" class="btn danger sm interrupt-trip-btn" data-trip="${t.id}" data-issue="${i.id}" data-revision="${t.revision}">中斷行程</button>`:''}${tripManage&&i.status==='handling'&&t?.status==='interrupted'?`<button type="button" class="btn warning sm handover-trip-btn" data-trip="${t.id}" data-issue="${i.id}">換司機／換車</button><button type="button" class="btn success sm resume-trip-btn" data-trip="${t.id}" data-issue="${i.id}">恢復行程</button><button type="button" class="btn danger sm abort-trip-btn" data-trip="${t.id}" data-issue="${i.id}">終止行程</button>`:''}${canManage&&i.status==='handling'&&t?.status!=='interrupted'?`<button type="button" class="btn success sm resolve-trip-issue-btn" data-id="${i.id}">異常結案</button>`:''}<button type="button" class="btn outline sm trip-history-btn" data-trip="${i.tripId}">行程歷史</button></div></div>`; }).join('')||'<div class="empty">目前沒有異常</div>'}</div>`; }
+function dispatchIssues(){ const now=Date.now(),rows=Trip.issues(orgId()).filter(i=>{const created=new Date(i.createdAt||0).getTime();return !Number.isFinite(created)||created<=now;}).sort((a,b)=>new Date(b.createdAt)-new Date(a.createdAt)); return `<div class="page-head"><div><h2>異常中心</h2></div><button type="button" class="btn outline" data-guide-topic="司機異常回報">異常處理指引</button></div><div class="list">${rows.map(i=>{ const t=Trip.get(i.tripId),d=Organization.driver(i.driverId),canManage=Identity.can('issue.manage'),tripManage=Identity.can('trip.manage'); return `<div tabindex="-1" data-issue-card="${escapeHTML(i.id)}" class="list-item issue-card ${i.status==='resolved'?'resolved':''}"><div class="list-item-head"><div><h4>${escapeHTML(i.type)}</h4><p>${formatDateTime(i.createdAt)}・${escapeHTML(d?.name||'未知司機')}<br>${escapeHTML(t?.code||'無行程')}｜${escapeHTML(i.note||'無補充')}<br><span class="muted small">${i.acknowledgedAt?`接手 ${formatDateTime(i.acknowledgedAt)}・`:''}${i.handlingAt?`處理 ${formatDateTime(i.handlingAt)}・`:''}${i.resolvedAt?`結案 ${formatDateTime(i.resolvedAt)}`:''}<br>${(()=>{const s=Trip.issueSlaState(i);return `接手服務時限：${escapeHTML(s.label)}・期限 ${i.ackDueAt?formatDateTime(i.ackDueAt):'—'}`;})()}</span>${i.resolutionNote?`<br><strong>結案：</strong>${escapeHTML(i.resolutionNote)}`:''}</p></div><div style="display:grid;gap:6px;justify-items:end"><span class="pill ${Trip.issueStatusClass(i.status)}">${escapeHTML(Trip.issueStatusLabel(i.status))}</span><span class="pill ${Trip.issueSeverityClass(i.severity)}">${escapeHTML(Trip.issueSeverityLabel(i.severity))}</span></div></div><div class="item-actions">${canManage&&i.status==='open'?`<button type="button" class="btn primary sm acknowledge-issue-btn" data-id="${i.id}">接手異常</button>`:''}${canManage&&i.status==='acknowledged'?`<button type="button" class="btn warning sm handling-issue-btn" data-id="${i.id}">開始處理</button>`:''}${tripManage&&i.status==='handling'&&t?.status==='in_progress'?`<button type="button" class="btn danger sm interrupt-trip-btn" data-trip="${t.id}" data-issue="${i.id}" data-revision="${t.revision}">中斷行程</button>`:''}${tripManage&&i.status==='handling'&&t?.status==='interrupted'?`<button type="button" class="btn warning sm handover-trip-btn" data-trip="${t.id}" data-issue="${i.id}">換司機／換車</button><button type="button" class="btn success sm resume-trip-btn" data-trip="${t.id}" data-issue="${i.id}">恢復行程</button><button type="button" class="btn danger sm abort-trip-btn" data-trip="${t.id}" data-issue="${i.id}">終止行程</button>`:''}${canManage&&i.status==='handling'&&t?.status!=='interrupted'?`<button type="button" class="btn success sm resolve-trip-issue-btn" data-id="${i.id}">異常結案</button>`:''}<button type="button" class="btn outline sm trip-history-btn" data-trip="${i.tripId}">行程歷史</button></div></div>`; }).join('')||'<div class="empty">目前沒有異常</div>'}</div>`; }
 
 function platformHome(){
   const orgs=Organization.list(),active=orgs.filter(o=>o.active!==false),members=store.state.memberships.filter(m=>Identity.membershipStatus(m)==='active'),openReports=SystemReport.listAll().filter(r=>r.status==='open');
@@ -6310,7 +6419,7 @@ function platformReports(){
 }
 function ownerHome(){
   const operationDate=selectedTripDate||preferredOperationalDate(),k=Analytics.fleetDaily(orgId(),operationDate),pending=bookingSchedulingRows(operationDate),trips=Trip.list(orgId(),operationDate);
-  return `<div class="page-head"><div><h2>機構總覽</h2><p>${escapeHTML(currentOrg()?.name||'')}</p></div><div class="page-actions"><input class="inline-date" id="operationDateInput" type="date" value="${operationDate}">${Identity.can('booking.sync_google')?'<button type="button" class="btn outline" id="syncCustomerBookingsBtn">↻ 重新整理</button>':''}</div></div><div class="metric-grid"><div class="metric"><span>機構司機</span><strong>${Organization.drivers(orgId()).length}</strong></div><div class="metric"><span>調度人員</span><strong>${store.state.memberships.filter(m=>m.organizationId===orgId()&&m.role==='dispatcher'&&Identity.membershipStatus(m)==='active').length}</strong></div><div class="metric"><span>待排預約</span><strong>${pending.length}</strong></div><div class="metric"><span>行程</span><strong>${trips.length}</strong></div></div>${renderSchedulingWorkspace(operationDate,pending)}<section class="card"><div class="card-head"><div><h3>當日績效</h3></div></div>${renderKpiCards(k)}</section><section class="card"><div class="card-head"><div><h3>司機績效</h3></div></div>${renderDriverKpiTable(operationDate)}</section>`;
+  return `<div class="page-head"><div><h2>機構總覽</h2><p>${escapeHTML(currentOrg()?.name||'')}</p></div><div class="page-actions"><input class="inline-date" id="operationDateInput" type="date" value="${operationDate}">${Identity.can('booking.sync_google')?'<button type="button" class="btn outline" id="syncCustomerBookingsBtn">↻ 重新整理</button>':''}</div></div><div class="metric-grid"><div class="metric"><span>機構司機</span><strong>${Organization.drivers(orgId()).length}</strong></div><div class="metric"><span>調度人員</span><strong>${store.state.memberships.filter(m=>m.organizationId===orgId()&&m.role==='dispatcher'&&Identity.membershipStatus(m)==='active').length}</strong></div><div class="metric"><span>待排預約</span><strong>${pending.length}</strong></div><div class="metric"><span>行程</span><strong>${trips.length}</strong></div></div>${requesterNotificationsCard()}${renderSchedulingWorkspace(operationDate,pending)}<section class="card"><div class="card-head"><div><h3>當日績效</h3></div></div>${renderKpiCards(k)}</section><section class="card"><div class="card-head"><div><h3>司機績效</h3></div></div>${renderDriverKpiTable(operationDate)}</section>`;
 }
 function ownerUsers(){
   const memberships=store.state.memberships.filter(m=>m.organizationId===orgId()&&['driver','dispatcher'].includes(m.role));
@@ -7154,7 +7263,20 @@ function enhanceStaticAccessibility(){
   document.querySelectorAll('.modal').forEach(modal=>{modal.setAttribute('role','dialog');modal.setAttribute('aria-modal','true');});
 }
 function bindViewEvents(){
-  $('openOperationsGuideBtn')?.addEventListener('click',openOperationsGuide);
+  $('openOperationsGuideBtn')?.addEventListener('click',()=>openOperationsGuide());
+  $('openTotpBtn')?.addEventListener('click',openTotpModal);
+  document.querySelectorAll('.dispatch-issue-link').forEach(button=>button.addEventListener('click',()=>{
+    const id=button.dataset.id;
+    navigateToWorkspaceView('dispatch-issues');
+    const card=document.querySelector('[data-issue-card="'+CSS.escape(id)+'"]');
+    if(card){card.focus();card.scrollIntoView({block:'center'});}
+    else showToast('目前沒有這筆異常可查看');
+  }));
+  document.querySelectorAll('.dispatch-booking-link').forEach(button=>button.addEventListener('click',()=>{
+    const card=document.querySelector('[data-scheduling-booking="'+CSS.escape(button.dataset.id)+'"]');
+    if(card){card.focus();card.scrollIntoView({block:'center'});}
+  }));
+  document.querySelectorAll('[data-guide-topic]').forEach(button=>button.addEventListener('click',()=>openOperationsGuide(button.dataset.guideTopic)));
   $('benefitQuickRecipient')?.addEventListener('change',e=>{Object.assign(benefitQuickUiState,{recipientId:e.target.value||'',cmsLevel:'',identityCategory:'general',transportationApproved:'',touched:false});render();});
   $('benefitQuickCms')?.addEventListener('input',e=>{benefitQuickUiState.cmsLevel=e.target.value||'';benefitQuickUiState.touched=true;});
   $('benefitQuickIdentity')?.addEventListener('change',e=>{benefitQuickUiState.identityCategory=e.target.value||'general';benefitQuickUiState.touched=true;});
@@ -7351,6 +7473,13 @@ function bindViewEvents(){
 }
 function updateDriverClock(){ const now=new Date(),clock=$('driverNowClock');if(clock)clock.innerHTML=`${now.toLocaleTimeString('zh-TW',{hour12:false})}<small>現在時間</small>`;const t=Trip.nextForDriver(currentDriver()?.id,driverOperationalDate()),s=Trip.currentStep(t),count=$('driverCountdown'),label=$('driverCountdownLabel');if(count&&s){const diff=new Date(s.scheduledAt)-now;count.textContent=formatDuration(diff);label.textContent=diff>=0?`距預定${PHASE_LABELS[s.type]}`:`已超過預定${PHASE_LABELS[s.type]}`;}}
 
+$('sharedDeviceInput').checked=isSharedDevice();
+$('sharedDeviceInput').addEventListener('change',event=>{
+  if(event.currentTarget.checked)SessionStore.setItem(SHARED_DEVICE_KEY,'1');
+  else SessionStore.removeItem(SHARED_DEVICE_KEY);
+});
+$('totpEnrollBtn').addEventListener('click',enrollTotp);
+$('totpForm').addEventListener('submit',verifyTotp);
 $('loginForm')?.addEventListener('submit',event=>{event.preventDefault();login();});
 $('logoutBtn')?.addEventListener('click',logout);
 $('loginPhone')?.addEventListener('input',renderLoginSecurityState);
@@ -7485,7 +7614,7 @@ async function bootstrapApplication(){
         if(!resumed.ok)throw window.backendApiError(resumed.error,'SESSION_FAILED');
       }catch(error){
         if(error?.code!=='SESSION_REQUIRED')console.warn('[Bootstrap] production session resume rejected',error);
-        Identity.logout();clearProductionSensitiveCache_();
+        clearSharedDeviceDrafts();Identity.logout();clearProductionSensitiveCache_();
       }
     }
   }

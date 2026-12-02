@@ -1107,11 +1107,128 @@ async function flowRequesterDraft(cdp, baseUrl) {
     await page.send('Page.reload');
     await waitFor(page, "!window.draftBeforeReload && document.getElementById('rqPickup')?.value === '合成修改後上車地址'", '重新整理後復原草稿');
     record(S, '重新整理後可繼續填寫已保存的草稿', true);
+    await click(page, '#logoutBtn');
+    await waitFor(page, "document.getElementById('appShell').classList.contains('hidden')", '登出完成');
+    await evaluate(page, "document.getElementById('sharedDeviceInput').click()");
+    await login(page, U.req);
+    await goView(page, 'requester-new');
+    await enterAddress('合成共用裝置草稿');
+    record(S, '共用裝置草稿保存到分頁，個人草稿未被覆寫',
+      await evaluate(page, `JSON.parse(sessionStorage.getItem(${key}))?.pickupAddress`)==='合成共用裝置草稿'
+      && await evaluate(page, draftAddress)==='合成修改後上車地址');
+    await click(page, '#logoutBtn');
+    await waitFor(page, "document.getElementById('appShell').classList.contains('hidden')", '共用裝置已登出');
+    record(S, '共用裝置登出清除該帳號的預約草稿',
+      await evaluate(page, `!sessionStorage.getItem(${key}) && !localStorage.getItem(${key})`));
+
   } catch (e) {
     record(S, `流程中斷：${e.message}`, false);
     await screenshot(page, 'requester-draft');
   }
   await finishPage(page, S);
+}
+
+async function flowDispatchTodos(cdp, baseUrl, tokens) {
+  const S = '調度待辦與異常通知';
+  const issueId = 'ISS-E2E-OVERDUE';
+  const tripId = 'TRP-E2E-DRV';
+  const ownerId = 'USR-E2E-OWNER';
+  const at = new Date(Date.now() - 20 * 60000).toISOString();
+  const due = new Date(Date.now() - 5 * 60000).toISOString();
+  await admin.query("insert into users (id, display_name, active) values ($1, '合成機構負責人', true)", [ownerId]);
+  await admin.query("insert into memberships (id, user_id, organization_id, role, status) values ('M-E2E-OWNER', $1, $2, 'owner', 'active')", [ownerId, ORG]);
+  const data = { id: issueId, tripId, driverId: DRIVER_ID, organizationId: ORG, type: '乘客未出現',
+    status: 'open', requiresDispatch: true, createdAt: at, ackDueAt: due };
+  await admin.query("insert into app_state (collection,id,organization_id,trip_id,data) values ('issues',$1,$2,$3,$4)", [issueId, ORG, tripId, J(data)]);
+  await admin.query("insert into app_state (collection,id,organization_id,trip_id,data) values ('issues',$1,$2,$3,$4)", ['ISS-E2E-ACK', ORG, tripId, J({...data, id:'ISS-E2E-ACK', status:'acknowledged', acknowledgedAt:at, acknowledgedBy:U.dsp.id})]);
+  await admin.query("insert into app_state (collection,id,organization_id,trip_id,data) values ('issues',$1,$2,$3,$4)", ['ISS-E2E-NOT-DUE', ORG, tripId, J({...data, id:'ISS-E2E-NOT-DUE', ackDueAt:dayOffset(1)+'T00:00:00Z'})]);
+  const scope = await admin.connect();
+  try {
+    await scope.query('begin');
+    // 司機回報端點寫入後會依行程補上機構欄位，fixture 也套用相同的範圍。
+    await scope.query("select set_config('app.state_scope_override', '1', true)");
+    await scope.query("update app_state set organization_id=$1 where collection='issues' and id=any($2)",
+      [ORG, [issueId, 'ISS-E2E-ACK', 'ISS-E2E-NOT-DUE']]);
+    await scope.query('commit');
+  } catch (error) {
+    await scope.query('rollback');
+    throw error;
+  } finally {
+    scope.release();
+  }
+  const escalate = require('../../netlify/functions/issue-escalation').handler;
+  const first = await escalate();
+  const second = await escalate();
+  const { rows } = await admin.query("select recipient_user_id, payload from notifications where source='issue_escalation'");
+  record(S, '只通知逾時且未接手的異常，重跑不重複，收件人為該機構負責人',
+    first.statusCode===200 && second.statusCode===200 && rows.length===1 &&
+      rows[0].recipient_user_id===ownerId && J(rows[0].payload)===J({issueId}),
+    `first=${first.statusCode} second=${second.statusCode} notifications=${rows.length}`);
+  const page = await openPage(cdp, baseUrl + '#view=dispatch-home', 'dispatch-todos');
+  try {
+    await login(page, U.dsp);
+    const selector = `#dispatchTodos .dispatch-issue-link[data-id="${issueId}"]`;
+    await waitFor(page, `!!document.querySelector(${J(selector)})`, '逾時異常出現在待我處理');
+    record(S, '待辦標記逾時、顯示目前由誰處理與下一步', await evaluate(page,
+      `/逾時未接手/.test(document.querySelector(${J(selector)}).closest('.list-item').innerText) &&
+       /接手期限.*下一步/.test(document.querySelector(${J(selector)}).closest('.list-item').innerText)`));
+    await click(page, selector);
+    await waitFor(page, `document.activeElement?.getAttribute('data-issue-card')===${J(issueId)}`, '跳到對應異常');
+    await click(page, '[data-guide-topic="司機異常回報"]');
+    await waitFor(page, "document.getElementById('operationsGuideResults').innerText.includes('乘客未出現')", '開啟情境操作指引');
+    record(S, '待辦可跳到原異常，異常中心可開啟對應指引', true);
+  } catch (error) { record(S, error.message, false); }
+  await finishPage(page, S);
+}
+
+async function flowSensitiveMfa(cdp, baseUrl) {
+  const S = '敏感操作的雙因素驗證';
+  const auth = require('../../netlify/functions/_supabase-auth');
+  const original = auth.getProvider();
+  const factor = { id: 'synthetic-totp', factor_type: 'totp', status: 'verified' };
+  const resetRequest = `fetch('/api/v2/admin-reset-password',{method:'POST',headers:{'Content-Type':'application/json'},body:${J(J({userId:U.req.id}))}}).then(async r=>({status:r.status,code:(await r.json()).error?.code}))`;
+  const page = await openPage(cdp, baseUrl, 'sensitive-mfa');
+  const priorFlag = process.env.KAREOCAR_ADMIN_MFA_REQUIRED;
+  process.env.KAREOCAR_ADMIN_MFA_REQUIRED = '1';
+  let factors = [];
+  auth.setProvider({ ...original,
+    listTotpFactors: async () => factors,
+    enrollTotp: async () => {
+      factors = [{ ...factor, status: 'unverified' }];
+      return { factorId: factor.id, secret: 'SYNTHETICTESTKEY' };
+    },
+    verifyTotp: async (token, id, code) => {
+      if (id !== factor.id || code !== '123456') throw auth.authError('VALIDATION_ERROR', '驗證碼不正確');
+      factors = [factor];
+      const base = await original.signInWithPassword('+886' + U.root.phone.slice(1), PASSWORD);
+      return { ...base, accessToken: fx.mintAccessToken(U.root.id, { extra: { aal: 'aal2' } }) };
+    }
+  });
+  try {
+    await login(page, U.root);
+    const blocked = await evaluate(page, resetRequest);
+    record(S, '只有第一因素的登入被後端擋下密碼重設', blocked.status === 403 && blocked.code === 'MFA_REQUIRED');
+    await goView(page, 'account');
+    await click(page, '#openTotpBtn');
+    await waitFor(page, "!document.getElementById('totpEnrollBtn').classList.contains('hidden')", '驗證器設定');
+    await click(page, '#totpEnrollBtn');
+    await waitFor(page, "document.getElementById('totpSecret').textContent==='SYNTHETICTESTKEY'", '顯示驗證器設定金鑰');
+    await typeInto(page, '#totpCode', '000000');
+    await click(page, '#totpVerifyBtn');
+    await waitFor(page, "document.getElementById('totpStatus').textContent.includes('不正確')", '錯誤驗證碼被拒絕');
+    await typeInto(page, '#totpCode', '123456');
+    await click(page, '#totpVerifyBtn');
+    await waitFor(page, "!document.getElementById('totpModal').classList.contains('open')", '驗證完成');
+    const allowed = await evaluate(page, resetRequest);
+    record(S, '只有驗證供應端簽發的 AAL2 才能完成密碼重設，關窗後清除設定金鑰',
+      allowed.status===200 && await evaluate(page, "document.getElementById('totpSecret').textContent===''"));
+  } catch (error) { record(S, error.message, false); }
+  finally {
+    auth.setProvider(original);
+    if (priorFlag===undefined) delete process.env.KAREOCAR_ADMIN_MFA_REQUIRED;
+    else process.env.KAREOCAR_ADMIN_MFA_REQUIRED=priorFlag;
+  }
+  await finishPage(page,S);
 }
 
 async function flowPublicSettings(cdp, baseUrl) {
@@ -1241,6 +1358,8 @@ async function flowPublicSettings(cdp, baseUrl) {
     await flowPublicSettings(cdp, baseUrl);
     console.log('--- 預約草稿自動儲存與離開提醒 ---');
     await flowRequesterDraft(cdp, baseUrl);
+    await flowDispatchTodos(cdp, baseUrl, tokens);
+    await flowSensitiveMfa(cdp, baseUrl);
   } catch (e) {
     record('啟動', `端對端環境無法啟動：${e.message}`, false);
   } finally {
