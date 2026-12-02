@@ -597,10 +597,11 @@ async function flowCancel(cdp, baseUrl, tokens) {
     `select template, recipient_user_id from notifications where booking_id = $1 and source = 'cancel_booking_endpoint'`, [bookingId])).rows
     .map((r) => ({ data: { template: r.template, recipientId: r.recipient_user_id } }));
 
-  const page = await openPage(cdp, baseUrl, 'requester');
+  const page = await openPage(cdp, baseUrl + '#view=requester-bookings', 'requester');
   try {
     await login(page, U.req);
-    await goView(page, 'requester-bookings');
+    await waitFor(page, "location.hash==='#view=requester-bookings'&&!!document.querySelector('[data-view=requester-bookings].active')", '登入後回到我的預約');
+    record(S, '從我的預約連結登入後回到原頁', true);
 
     const cancelVia = async (bookingId) => {
       await waitFor(page, `!!document.querySelector('.requester-cancel-booking-btn[data-booking=${J(bookingId)}]')`, `${bookingId} 取消按鈕`);
