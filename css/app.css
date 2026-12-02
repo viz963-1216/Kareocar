@@ -1240,7 +1240,6 @@ body{color:var(--ux-ink);background:var(--ux-bg)}
 .login-card{max-width:456px;padding:28px;border-radius:24px}
 .login-brand{padding-bottom:18px;margin-bottom:18px;border-bottom:1px solid #e8edf3}
 .login-brand p{color:#78879a}
-.login-section-label{margin:0 0 10px;font-size:12px;font-weight:700;color:#536174;letter-spacing:.04em}
 .password-field{position:relative}
 .password-field input{padding-right:76px}
 .password-toggle{position:absolute;right:7px;bottom:7px;min-height:34px!important;height:34px;border:0;border-radius:9px;padding:0 10px;background:#eef3f8;color:#315272;font-size:12px;font-weight:700}
@@ -1578,14 +1577,39 @@ input::placeholder,textarea::placeholder{color:#AEAEB2}
 
 /* Login */
 .login-screen{
-  background:linear-gradient(180deg,#FAFAFC,#F5F5F7);
+  background:radial-gradient(ellipse at top,#e7f0ff,transparent 68%),#f5f7fb;
 }
 .login-card{
   border-radius:22px;
-  border-color:#E2E2E7;
-  box-shadow:0 20px 56px rgba(0,0,0,.08);
+  border-color:#dce5f2;
+  box-shadow:0 20px 56px rgba(31,62,105,.12);
 }
 .login-brand h1{font-weight:700;color:#1D1D1F}
+.login-password-heading{
+  display:flex;
+  justify-content:space-between;
+  align-items:baseline;
+  gap:12px;
+}
+.login-form input{min-height:46px;font-size:16px}
+.login-card .btn.login-help{
+  min-height:44px;
+  padding-inline:10px;
+  color:#164b9e;
+  background:transparent;
+  border-color:transparent;
+  box-shadow:none;
+}
+.login-card .btn.login-help:hover{
+  background:#edf4ff;
+  text-decoration:underline;
+}
+.login-card .btn.login-help.security-required{
+  color:#fff;
+  background:var(--danger);
+  border-color:var(--danger);
+}
+.login-register{margin-top:10px;text-align:center}
 .social-btn{border-radius:12px;border-color:#D1D1D6;box-shadow:none}
 .social-btn.apple{background:#1D1D1F;border-color:#1D1D1F}
 .login-note,.privacy-minimal{background:#FAFAFC;border-color:#E2E2E7}

@@ -17,12 +17,24 @@
 <div id="backendWriteHealthBanner" class="hidden" role="alert" aria-live="assertive" style="position:fixed;left:50%;top:10px;transform:translateX(-50%);z-index:510;width:min(94vw,860px);padding:11px 14px;border-radius:13px;border:1px solid #9ec2f8;background:#eef6ff;color:#174f99;box-shadow:0 10px 28px rgba(0,0,0,.12);font-size:12px;line-height:1.55;font-weight:800"></div>
 <div id="storageHealthBanner" class="hidden" role="alert" aria-live="assertive" style="position:fixed;left:50%;top:10px;transform:translateX(-50%);z-index:500;width:min(94vw,860px);padding:11px 14px;border-radius:13px;border:1px solid #efc27d;background:#fff7e8;color:#7b520d;box-shadow:0 10px 28px rgba(0,0,0,.12);font-size:12px;line-height:1.55;font-weight:800"></div>
 <div id="previewRuntimeError" class="hidden" role="alert" style="position:fixed;left:12px;right:12px;top:12px;z-index:9999;padding:12px 14px;border-radius:12px;background:#fdecef;color:#8f2630;border:1px solid #efb7bc;font-size:12px;line-height:1.55;box-shadow:0 8px 24px rgba(0,0,0,.12)"></div>
-<section class="login-screen" id="loginScreen">
+<section class="login-screen" id="loginScreen" aria-labelledby="loginTitle" tabindex="-1">
   <div class="login-card">
-    <div class="login-brand"><div class="logo">安</div><div><h1>安心接送</h1><p>讓每一趟照護接送更安心</p></div></div>
-    <div class="form-grid">
-      <div class="form-field"><label for="loginPhone">手機號碼</label><input id="loginPhone" inputmode="tel" autocomplete="username" placeholder="請輸入手機號碼" /></div>
-      <div class="form-field"><label for="loginPassword">密碼</label><input id="loginPassword" type="password" autocomplete="current-password" placeholder="請輸入密碼" /></div>
+    <div class="login-brand">
+      <div class="logo" aria-hidden="true">安</div>
+      <h1 id="loginTitle">登入安心接送</h1>
+    </div>
+    <form class="form-grid login-form" id="loginForm" method="post" aria-labelledby="loginTitle">
+      <div class="form-field">
+        <label for="loginPhone">手機號碼</label>
+        <input id="loginPhone" type="tel" autocomplete="username" placeholder="請輸入手機號碼" required />
+      </div>
+      <div class="form-field">
+        <div class="login-password-heading">
+          <label for="loginPassword">密碼</label>
+          <button class="btn outline sm login-help" id="forgotPasswordBtn" type="button">忘記密碼</button>
+        </div>
+        <input id="loginPassword" type="password" autocomplete="current-password" placeholder="請輸入密碼" required />
+      </div>
       <div class="login-security-panel hidden" id="loginSecurityPanel" aria-live="polite">
         <div class="login-security-message" id="loginSecurityMessage"></div>
         <div class="login-captcha-row hidden" id="loginCaptchaRow">
@@ -34,15 +46,14 @@
           <div class="form-field captcha-input-field"><label for="loginCaptchaInput">請輸入上方數字</label><input id="loginCaptchaInput" inputmode="numeric" autocomplete="off" maxlength="4" placeholder="4 位數字" /></div>
         </div>
       </div>
-      <button class="btn primary block" id="loginBtn" type="button">登入系統</button>
+      <button class="btn primary block" id="loginBtn" type="submit">登入</button>
       <div class="login-divider" id="loginSocialDivider"><span>或</span></div>
       <button class="btn outline block social-login-btn" id="oauthGoogleBtn" type="button">使用 Google 登入</button>
       <button class="btn outline block social-login-btn hidden" id="oauthFacebookBtn" type="button">使用 Facebook 登入</button>
-      <button class="btn outline sm block" id="forgotPasswordBtn" type="button">忘記密碼</button>
-      <button class="btn secondary sm block" id="openRegisterBtn" type="button">新增帳號</button>
-    </div>
-<div class="login-legal"><a href="legal/terms.html" target="_blank" rel="noopener">服務條款</a>・<a href="legal/privacy.html" target="_blank" rel="noopener">隱私權政策</a></div>
-<div id="loginReleaseVersion" class="app-version-note">版本 V12.25.81｜正式版</div>
+    </form>
+    <div class="login-register"><button class="btn outline sm login-help" id="openRegisterBtn" type="button">建立帳號</button></div>
+    <div class="login-legal"><a href="legal/terms.html" target="_blank" rel="noopener">服務條款</a>・<a href="legal/privacy.html" target="_blank" rel="noopener">隱私權政策</a></div>
+    <div id="loginReleaseVersion" class="app-version-note">版本 V12.25.81｜正式版</div>
   </div>
 </section>
 
