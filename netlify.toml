@@ -195,3 +195,12 @@
   from = "/api/v2/cancel-booking"
   to = "/.netlify/functions/v2-cancel-booking"
   status = 200
+
+[[redirects]]
+  from = "/api/v2/totp"
+  to = "/.netlify/functions/v2-totp"
+  status = 200
+
+# 每五分鐘檢查首度逾時且未接手的異常。
+[functions."issue-escalation"]
+  schedule = "*/5 * * * *"

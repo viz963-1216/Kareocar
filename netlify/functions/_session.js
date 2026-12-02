@@ -114,6 +114,14 @@ async function assertSessionActive(client, session) {
   }
 }
 
+function requireSensitiveMfa(claims) {
+  if (process.env.KAREOCAR_ADMIN_MFA_REQUIRED !== '1') return;
+  if (claims.authUserId !== claims.userId) {
+    throw sessionError('FORBIDDEN', '請使用機構帳號的手機號碼與密碼登入，再進行雙因素驗證');
+  }
+  if (claims.aal !== 'aal2') throw sessionError('MFA_REQUIRED', '請先完成雙因素驗證，再重新執行此操作');
+}
+
 /** 讓這個使用者所有既有的 access token 失效。回傳新的生效起點（epoch 秒）。 */
 async function revokeSessions(client, userId) {
   const { rows } = await client.query('select app.revoke_sessions($1) as valid_after', [userId]);
@@ -129,5 +137,5 @@ async function waitUntilValid(validAfterEpochSeconds) {
 module.exports = {
   ACCESS_COOKIE, REFRESH_COOKIE,
   readCookie, sessionCookies, clearSessionCookies, assertSameOrigin,
-  requireSession, assertSessionActive, revokeSessions, waitUntilValid
+  requireSession, assertSessionActive, requireSensitiveMfa, revokeSessions, waitUntilValid
 };

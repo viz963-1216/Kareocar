@@ -55,6 +55,7 @@ exports.handler = async (event) => {
     let createdAuthUserId = null;
     const data = await withUser(claims.userId, async (client) => {
       await session.assertSessionActive(client, claims);
+      session.requireSensitiveMfa(claims);
 
       const org = (await client.query(
         'select id, name from organizations where id = $1 and active', [organizationId])).rows[0];

@@ -1610,6 +1610,8 @@ input::placeholder,textarea::placeholder{color:#AEAEB2}
   border-color:var(--danger);
 }
 .login-register{margin-top:10px;text-align:center}
+.login-entry-note{margin:12px 0 0;text-align:center;font-size:.875rem;color:#475569}
+#totpSecret{overflow-wrap:anywhere;user-select:all}
 .social-btn{border-radius:12px;border-color:#D1D1D6;box-shadow:none}
 .social-btn.apple{background:#1D1D1F;border-color:#1D1D1F}
 .login-note,.privacy-minimal{background:#FAFAFC;border-color:#E2E2E7}

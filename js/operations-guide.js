@@ -3,6 +3,13 @@ const sourceUrl = 'https://github.com/viz963-1216/Kareocar/blob/de7c0ba3c4fe9701
 
 const guides = [
   {
+    title: '司機異常回報',
+    text: '收到司機回報後，先接手異常，再開始處理。乘客未出現時，先確認接送點並聯絡乘客或聯絡人，將處置結果記入異常。行程已中斷時，先依現況恢復或終止行程，再結案。',
+    keywords: '異常處理 乘客未出現 乘客未到 接手 中斷 結案',
+    source: 'https://github.com/viz963-1216/Kareocar/blob/16d7043e22c9f18bd374f977c5a19c191a13a935/js/app.js#L4130',
+    version: '16d7043'
+  },
+  {
     title: '預約與服務對象',
     text: '需求者可以替自己或家人提出預約。每筆預約對應一位服務對象，可選單程或來回。',
     keywords: '預約 服務對象 家人 載送 單程 來回'
@@ -43,10 +50,10 @@ export function renderOperationsGuide(query, results) {
     const description = document.createElement('p');
     description.textContent = guide.text;
     const source = document.createElement('a');
-    source.href = sourceUrl;
+    source.href = guide.source || sourceUrl;
     source.target = '_blank';
     source.rel = 'noopener';
-    source.textContent = `Kareocar 作業規則（${sourceVersion}）`;
+    source.textContent = `Kareocar 作業規則（${guide.version || sourceVersion}）`;
     article.append(title, description, source);
     results.appendChild(article);
   }

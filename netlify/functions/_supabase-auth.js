@@ -242,6 +242,30 @@ const httpProvider = {
   },
 
   /** 這個使用者目前的登入方式（Supabase 的 identities）。 */
+  async listTotpFactors(accessToken) {
+    const result = await call('/auth/v1/user', { method: 'GET', key: env('SUPABASE_ANON_KEY'), bearer: accessToken });
+    if (result.status !== 200) throw providerError(result, 'SESSION_INVALID', '請重新登入');
+    return (result.data?.factors || []).filter(factor => factor.factor_type === 'totp');
+  },
+
+  async enrollTotp(accessToken) {
+    const result = await call('/auth/v1/factors', {
+      key: env('SUPABASE_ANON_KEY'), bearer: accessToken, body: { factor_type: 'totp' }
+    });
+    if (result.status !== 200 && result.status !== 201) throw providerError(result, 'VALIDATION_ERROR', '無法新增驗證器');
+    return { factorId: result.data.id, secret: result.data.totp.secret };
+  },
+
+  async verifyTotp(accessToken, factorId, code) {
+    const path = '/auth/v1/factors/' + encodeURIComponent(factorId);
+    const options = { key: env('SUPABASE_ANON_KEY'), bearer: accessToken };
+    const challenge = await call(path + '/challenge', options);
+    if (challenge.status !== 200) throw providerError(challenge, 'VALIDATION_ERROR', '無法開始驗證，請重試');
+    const result = await call(path + '/verify', { ...options, body: { challenge_id: challenge.data.id, code } });
+    if (result.status !== 200) throw providerError(result, 'VALIDATION_ERROR', '驗證碼不正確或已失效');
+    return tokensFrom(result.data);
+  },
+
   async listIdentities(accessToken) {
     const result = await call('/auth/v1/user', { method: 'GET', key: env('SUPABASE_ANON_KEY'), bearer: accessToken });
     if (result.status !== 200) throw providerError(result, 'SESSION_INVALID', '登入工作階段已失效，請重新登入');
@@ -332,7 +356,7 @@ async function verifyAccessToken(token) {
   if (claims.app_user_id !== undefined && (typeof claims.app_user_id !== 'string' || !claims.app_user_id)) {
     throw authError('SESSION_INVALID', '登入工作階段無效，請重新登入');
   }
-  return { userId: claims.app_user_id || claims.sub, authUserId: claims.sub, iat: Number(claims.iat) || 0, exp: Number(claims.exp) };
+  return { userId: claims.app_user_id || claims.sub, authUserId: claims.sub, iat: Number(claims.iat) || 0, exp: Number(claims.exp), aal: claims.aal };
 }
 
 module.exports = {
@@ -347,6 +371,9 @@ module.exports = {
   listIdentities: (...a) => provider.listIdentities(...a),
   listUserIdentities: (...a) => provider.listUserIdentities(...a),
   unlinkIdentity: (...a) => provider.unlinkIdentity(...a),
+  listTotpFactors: (...a) => provider.listTotpFactors(...a),
+  enrollTotp: (...a) => provider.enrollTotp(...a),
+  verifyTotp: (...a) => provider.verifyTotp(...a),
   OAUTH_PROVIDERS, assertOAuthProvider, pkcePair, authorizeUrl,
   verifyAccessToken, setProvider, getProvider, authError
 };
