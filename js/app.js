@@ -4902,6 +4902,17 @@ const visibleNavs=()=>{
 };
 const canView=(viewId)=>NAVS.some(nav=>nav.id===viewId&&Identity.can(nav.permission));
 
+const WORKSPACE_VIEW_HASH='#view=';
+const OAUTH_RETURN_VIEW_KEY='careRide.oauthReturnView';
+function requestedWorkspaceView(){
+  const hash=location.hash;
+  return hash.startsWith(WORKSPACE_VIEW_HASH)?hash.slice(WORKSPACE_VIEW_HASH.length):'';
+}
+function replaceWorkspaceViewHash(view){
+  const hash=view?WORKSPACE_VIEW_HASH+view:'';
+  if(location.hash!==hash)history.replaceState(history.state,'',location.pathname+location.search+hash);
+}
+
 let currentView='';
 let currentDestination='';
 let selectedBookingId='';
@@ -5133,7 +5144,7 @@ function formatLockCountdown(ms){
 function renderLoginSecurityState(){
   const phone=$('loginPhone').value.trim(),state=LoginSecurity.status(phone),panel=$('loginSecurityPanel'),row=$('loginCaptchaRow'),msg=$('loginSecurityMessage'),loginBtn=$('loginBtn'),password=$('loginPassword'),forgot=$('forgotPasswordBtn');
   panel.classList.remove('warning','danger');forgot.classList.remove('security-required');
-  password.disabled=false;loginBtn.disabled=false;
+  password.disabled=false;loginBtn.disabled=loginBtn.hasAttribute('aria-busy');
   if(state.locked){
     panel.classList.remove('hidden');panel.classList.add('danger');row.classList.add('hidden');msg.textContent=`密碼輸入錯誤已達 ${state.failures} 次，暫停輸入 3 分鐘。剩餘 ${formatLockCountdown(state.remainingMs)}。`;password.disabled=true;loginBtn.disabled=true;forgot.textContent='忘記密碼';return;
   }
@@ -5146,6 +5157,9 @@ function openForgotPassword(){
   openModal('forgotPasswordModal');
 }
 async function login(){
+  const btn=$('loginBtn');
+  if(btn.disabled)return;
+
   const phone=$('loginPhone').value.trim(),
         password=$('loginPassword').value;
 
@@ -5161,7 +5175,6 @@ async function login(){
     return;
   }
 
-  const btn=$('loginBtn');
   setButtonBusy(btn,true,'登入中…');
 
   try{
@@ -5274,6 +5287,7 @@ async function login(){
     }
   }finally{
     setButtonBusy(btn,false);
+    if(!$('loginScreen').classList.contains('hidden'))renderLoginSecurityState();
   }
 }
 async function logout(){ const actor=authoritativeCurrentActor_();let flushed={ok:true};try{flushed=await store.flushAuthoritative?.()||{ok:true};}catch(error){flushed={ok:false,error};}if(!flushed.ok&&actor)authoritativeDiscardActorQueue_(actor);Identity.logout();clearProductionSensitiveCache_();clearInterval(clockTimer);clearInterval(bookingExpiryTimer);document.body.classList.remove('driver-mode');$('appShell').classList.add('hidden');$('loginScreen').classList.remove('hidden');if(!flushed.ok)showToast('尚未由伺服器確認的異動已丟棄，避免未同步資料殘留在此裝置');}
@@ -5281,7 +5295,9 @@ function setupApp(){
   if(!applyIdentityContext()){ logout(); return; }
   Booking.expireStaleOpen({source:'app_setup'});
   selectedTripDate=preferredOperationalDate();selectedCalendarMonth=selectedTripDate.slice(0,7);optimizerDate=selectedTripDate;kpiDate=selectedTripDate;
-  currentView=visibleNavs()[0]?.id||''; renderNav(); render(); updateSyncUI();
+  const requestedView=requestedWorkspaceView();
+  currentView=canView(requestedView)?requestedView:(visibleNavs()[0]?.id||'');
+  renderNav(); render(); updateSyncUI();
   clearInterval(clockTimer);clearInterval(bookingExpiryTimer); clockTimer=setInterval(()=>{ if(Identity.can('trip.read_own')&&currentView==='driver-home') updateDriverClock(); },1000);
   bookingExpiryTimer=setInterval(()=>{const result=Booking.expireStaleOpen({source:'expiry_timer'});if(result.count>0)render();},60000);
 }
@@ -5319,19 +5335,28 @@ function renderNav(){
   $('mobileNav').style.gridTemplateColumns=`repeat(${Math.max(primaryNavs.length+(useMore?1:0),1)},minmax(64px,1fr))`;
   const moreNav=$('mobileMoreNav');
   if(moreNav) moreNav.innerHTML=secondaryNavs.map(({id,icon,label})=>`<button class="nav-btn ${id===currentView?'active':''}" data-view="${id}" type="button"><span class="nav-icon-wrap" aria-hidden="true">${navIcon(id,icon)}</span><span>${label}</span></button>`).join('');
-  document.querySelectorAll('[data-view]').forEach(btn=>btn.addEventListener('click',()=>{
-    if(!canView(btn.dataset.view)){ showToast('你沒有此頁面的檢視權限'); return; }
-    const nextView=btn.dataset.view;
-    let requesterDraftAutoSaved=false;
-    if(currentView==='requester-new'&&nextView!=='requester-new'&&!editingRequesterBookingId&&requesterHasUnsavedDraftOnPage()){
-      saveRequesterDraftFromDom({markDirty:false});
-      requesterDraftDirty=false;
-      requesterDraftAutoSaved=true;
-    }
-    currentView=nextView;if(currentView==='requester-new'){const d=loadRequesterDraft();requesterWizardStep=Math.max(1,Math.min(4,Number(d?.step)||1));} closeModal('mobileMoreModal'); renderNav(); render();
-    if(requesterDraftAutoSaved)showToast('預約草稿已自動保存，可從首頁繼續填寫');
-  }));
+  document.querySelectorAll('[data-view]').forEach(btn=>btn.addEventListener('click',()=>navigateToWorkspaceView(btn.dataset.view)));
   $('mobileMoreBtn')?.addEventListener('click',()=>openModal('mobileMoreModal'));
+}
+function navigateToWorkspaceView(nextView){
+  if(!canView(nextView)){
+    replaceWorkspaceViewHash(currentView);
+    showToast('你沒有此頁面的檢視權限');
+    return;
+  }
+  const saveDraft=currentView==='requester-new'&&nextView!=='requester-new'&&!editingRequesterBookingId&&requesterHasUnsavedDraftOnPage();
+  if(saveDraft){
+    saveRequesterDraftFromDom({markDirty:false});
+    requesterDraftDirty=false;
+  }
+  currentView=nextView;
+  if(currentView==='requester-new'){
+    const draft=loadRequesterDraft();
+    requesterWizardStep=Math.max(1,Math.min(4,Number(draft?.step)||1));
+  }
+  closeModal('mobileMoreModal');
+  renderNav(); render();
+  if(saveDraft)showToast('預約草稿已自動保存，可從首頁繼續填寫');
 }
 function enhanceResponsiveTables(){
   const mobile=typeof window!=='undefined'&&window.matchMedia?.('(max-width:899px)').matches;
@@ -5389,12 +5414,12 @@ function render(){
   document.body.classList.remove('ui-role-requester','ui-role-driver','ui-role-dispatcher','ui-role-owner','ui-role-super_admin');
   document.body.classList.add(`ui-role-${currentRoleClass}`);
   document.body.classList.toggle('driver-mode',currentRoleClass==='driver');
-  const nav=NAVS.find(n=>n.id===currentView);
   if(!currentView||!canView(currentView)){
     const fallback=visibleNavs()[0];
-    if(!fallback){ $('topTitle').textContent='無可用功能'; $('contentRoot').innerHTML='<div class="empty">此帳號目前沒有可使用的功能，請聯絡管理員。</div>'; return; }
+    if(!fallback){ replaceWorkspaceViewHash(''); $('topTitle').textContent='無可用功能'; $('contentRoot').innerHTML='<div class="empty">此帳號目前沒有可使用的功能，請聯絡管理員。</div>'; return; }
     currentView=fallback.id;
   }
+  replaceWorkspaceViewHash(currentView);
   const activeNav=NAVS.find(n=>n.id===currentView); $('topTitle').textContent=(NAV_LABEL_BY_ROLE[role()]||{})[currentView]||activeNav?.label||'工作台';
   const renderer=VIEW_RENDERERS[currentView],root=$('contentRoot');
   const keep=lastRenderedView===currentView&&root.firstElementChild?captureViewContext_(root):null;
@@ -6609,7 +6634,12 @@ async function saveStaff(){
 // Google、Facebook 登入（#58）：按鈕連到自己的 API，token 只在 HttpOnly cookie
 const OAUTH_LABELS={google:'Google',facebook:'Facebook'};
 const LOGIN_ERROR_MESSAGES={provider_disabled:'這個登入方式目前沒有開放，請改用手機號碼登入',provider_taken:'這個帳號已經綁定另一個同類型的社群帳號，請先解除再綁定',cancelled:'已取消社群登入',expired:'登入逾時，請再試一次',identity_in_use:'這個社群帳號已經綁定在其他帳號上',account_disabled:'此帳號已停用，請聯絡平台管理者',retry:'請再試一次',failed:'社群登入失敗，請再試一次或改用手機登入'};
-function startSocialLogin_(provider){location.assign(`${APP_CONFIG.oauthStartUrl}?provider=${encodeURIComponent(provider)}`);}
+function startSocialLogin_(provider){
+  const view=requestedWorkspaceView();
+  if(NAVS.some(nav=>nav.id===view))SessionStore.setItem(OAUTH_RETURN_VIEW_KEY,view);
+  else SessionStore.removeItem(OAUTH_RETURN_VIEW_KEY);
+  location.assign(`${APP_CONFIG.oauthStartUrl}?provider=${encodeURIComponent(provider)}`);
+}
 async function getJson_(url){
   const response=await apiFetch(url,{method:'GET',headers:{Accept:'application/json'},cache:'no-store'});
   const result=await response.json().catch(()=>null);
@@ -6620,7 +6650,7 @@ async function handleOAuthReturn_(){
   const params=new URLSearchParams(location.search);
   const err=params.get('login_error'),bind=params.get('bind'),linked=params.get('linked');
   if(!err&&!bind&&!linked)return;
-  history.replaceState(null,'',location.pathname);
+  history.replaceState(history.state,'',location.pathname+location.hash);
   if(err)showToast(LOGIN_ERROR_MESSAGES[err]||LOGIN_ERROR_MESSAGES.failed);
   if(linked)showToast(`已綁定 ${OAUTH_LABELS[linked]||'社群帳號'} 登入`);
   if(bind&&!Identity.currentUser())await openOAuthBind_();
@@ -6648,8 +6678,8 @@ async function submitOAuthBind_(mode){
     // 登入狀態由轉回後的 /api/v2/session 確認（markBackendSession 在這個範圍拿不到，也不需要）
     const result=await backendJsonPost(APP_CONFIG.oauthBindUrl,body);
     // 綁定既有帳號：伺服器記下對應並以手機密碼登入，不必再到 Google／Facebook 確認一次
-    if(result?.data?.mode==='existing'){showToast('已綁定，下次可以直接用社群帳號登入');setTimeout(()=>location.replace('/'),1200);return;}
-    location.replace('/');
+    if(result?.data?.mode==='existing'){showToast('已綁定，下次可以直接用社群帳號登入');setTimeout(()=>location.reload(),1200);return;}
+    location.reload();
   }catch(error){showToast(error?.message||'綁定失敗');}
   finally{setButtonBusy(btn,false);}
 }
@@ -7165,8 +7195,9 @@ function bindViewEvents(){
 }
 function updateDriverClock(){ const now=new Date(),clock=$('driverNowClock');if(clock)clock.innerHTML=`${now.toLocaleTimeString('zh-TW',{hour12:false})}<small>現在時間</small>`;const t=Trip.nextForDriver(currentDriver()?.id,driverOperationalDate()),s=Trip.currentStep(t),count=$('driverCountdown'),label=$('driverCountdownLabel');if(count&&s){const diff=new Date(s.scheduledAt)-now;count.textContent=formatDuration(diff);label.textContent=diff>=0?`距預定${PHASE_LABELS[s.type]}`:`已超過預定${PHASE_LABELS[s.type]}`;}}
 
-$('loginBtn')?.addEventListener('click',login);$('logoutBtn')?.addEventListener('click',logout);
-$('loginPhone')?.addEventListener('input',renderLoginSecurityState);$('loginPassword')?.addEventListener('keydown',e=>{if(e.key==='Enter')login();});$('loginCaptchaInput')?.addEventListener('keydown',e=>{if(e.key==='Enter')login();});
+$('loginForm')?.addEventListener('submit',event=>{event.preventDefault();login();});
+$('logoutBtn')?.addEventListener('click',logout);
+$('loginPhone')?.addEventListener('input',renderLoginSecurityState);
 $('refreshLoginCaptchaBtn')?.addEventListener('click',()=>{$('loginCaptchaCode').textContent=LoginSecurity.refreshCaptcha($('loginPhone').value);$('loginCaptchaInput').value='';});
 $('openRegisterBtn')?.addEventListener('click',()=>{
   try{
@@ -7281,6 +7312,11 @@ window.addEventListener('online',async()=>{const r=await Trip?.syncOfflineQueue?
 })();
 
 async function bootstrapApplication(){
+  // OAuth 的回呼會開啟新文件。只暫存本分頁的工作台名稱，真正的頁面權限仍由 setupApp 確認。
+  const oauthReturnView=SessionStore.getItem(OAUTH_RETURN_VIEW_KEY);
+  SessionStore.removeItem(OAUTH_RETURN_VIEW_KEY);
+  if(!location.hash&&NAVS.some(nav=>nav.id===oauthReturnView))replaceWorkspaceViewHash(oauthReturnView);
+
   // Production boot is fail-closed for identity and data: nothing is
   // rendered from local state until the server has authenticated the session.
   {
@@ -7339,6 +7375,12 @@ async function bootstrapApplication(){
   },650);
   return {ok:true,benefitInit,benefitLatestInit};
 }
+window.addEventListener('hashchange',()=>{
+  if(!Identity.currentUser()||(location.hash&&!location.hash.startsWith(WORKSPACE_VIEW_HASH)))return;
+  const view=requestedWorkspaceView()||visibleNavs()[0]?.id||'';
+  if(view!==currentView)navigateToWorkspaceView(view);
+  else replaceWorkspaceViewHash(currentView);
+});
 // 切回這個分頁時在背景重新載入資料（別人可能已經接案、排車），畫面照上面的規則保留位置與輸入
 document.addEventListener('visibilitychange',async()=>{
   if(document.visibilityState!=='visible'||!careRideBootCompleted||!Identity.currentUser())return;

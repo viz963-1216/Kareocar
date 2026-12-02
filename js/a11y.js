@@ -7,7 +7,14 @@
 
   function setupLandmarks(){
     if(!q('.skip-link')){
-      const a=document.createElement('a');a.className='skip-link';a.href='#contentRoot';a.textContent='跳到主要內容';document.body.prepend(a);
+      const a=document.createElement('a');a.className='skip-link';a.href='#contentRoot';a.textContent='跳到主要內容';
+      a.addEventListener('click',event=>{
+        const target=q('#appShell.hidden')?q('#loginScreen'):q('#contentRoot');
+        if(!target)return;
+        event.preventDefault();
+        target.focus();
+      });
+      document.body.prepend(a);
     }
     const root=q('#contentRoot');if(root){root.setAttribute('role','main');root.setAttribute('tabindex','-1');}
     const toast=q('#toast');if(toast){toast.setAttribute('role','status');toast.setAttribute('aria-live','polite');toast.setAttribute('aria-atomic','true');}
@@ -17,11 +24,6 @@
   }
 
   function setupLogin(){
-    const card=q('.login-card');if(!card)return;
-    const grid=card.querySelector('.form-grid');
-    if(grid&&!card.querySelector('.login-section-label')){
-      const label=document.createElement('div');label.className='login-section-label';label.textContent='使用手機號碼登入';grid.parentNode.insertBefore(label,grid);
-    }
     const password=q('#loginPassword');
     if(password&&!q('#loginPasswordToggle')){
       const field=password.closest('.form-field');field?.classList.add('password-field');
