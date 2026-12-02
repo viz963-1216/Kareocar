@@ -870,6 +870,62 @@ async function flowFamily(cdp, baseUrl, tokens) {
 }
 
 // ================================================================ F. 登入方式開關與客服聯絡（#79）
+async function flowRequesterDraft(cdp, baseUrl) {
+  const S = '預約草稿';
+  const page = await openPage(cdp, baseUrl + '#view=requester-new', 'requester-draft');
+  const key = J(`careRideRequesterBookingDraftV2:${U.req.id}`);
+  const draftAddress = `JSON.parse(localStorage.getItem(${key}))?.pickupAddress`;
+  const shouldWarn = () => evaluate(page, "!window.dispatchEvent(new Event('beforeunload', { cancelable: true }))");
+  const enterAddress = (address) => evaluate(page, `(() => {
+    const pickup = document.getElementById('rqPickup');
+    pickup.value = ${J(address)};
+    pickup.dispatchEvent(new Event('input', { bubbles: true }));
+  })()`);
+  try {
+    await login(page, U.req);
+    await waitFor(page, "!!document.getElementById('rqPickup')", '新增預約表單');
+    await enterAddress('合成草稿上車地址');
+    record(S, '輸入時草稿已寫入瀏覽器，離開時不攔截',
+      await evaluate(page, draftAddress) === '合成草稿上車地址' && !await shouldWarn());
+
+    await evaluate(page, `(() => {
+      window.originalSetItem = Storage.prototype.setItem;
+      Storage.prototype.setItem = function (name, value) {
+        if (this === localStorage && name === ${key}) throw new DOMException('Test storage quota', 'QuotaExceededError');
+        return window.originalSetItem.call(this, name, value);
+      };
+    })()`);
+    record(S, '已有相同的草稿時可離開，即使新的寫入會失敗', !await shouldWarn());
+    await enterAddress('合成修改後上車地址');
+    record(S, '最新內容寫入失敗，舊版草稿不會讓提醒消失',
+      await evaluate(page, draftAddress) === '合成草稿上車地址' && await shouldWarn());
+    const stayed = await evaluate(page, `(() => {
+      const confirm = window.confirm;
+      let prompted = false;
+      try {
+        window.confirm = () => { prompted = true; return false; };
+        document.querySelector('[data-view="requester-home"]').click();
+        return prompted && location.hash === '#view=requester-new' && !!document.getElementById('rqPickup');
+      } finally {
+        window.confirm = confirm;
+      }
+    })()`);
+    record(S, '站內離開時寫入失敗，可取消換頁並保留目前輸入', stayed);
+
+    await evaluate(page, 'Storage.prototype.setItem = window.originalSetItem');
+    record(S, '離開前重試成功即放行，瀏覽器保存最新草稿',
+      !await shouldWarn() && await evaluate(page, draftAddress) === '合成修改後上車地址');
+    await evaluate(page, 'window.draftBeforeReload = true');
+    await page.send('Page.reload');
+    await waitFor(page, "!window.draftBeforeReload && document.getElementById('rqPickup')?.value === '合成修改後上車地址'", '重新整理後復原草稿');
+    record(S, '重新整理後可繼續填寫已保存的草稿', true);
+  } catch (e) {
+    record(S, `流程中斷：${e.message}`, false);
+    await screenshot(page, 'requester-draft');
+  }
+  await finishPage(page, S);
+}
+
 async function flowPublicSettings(cdp, baseUrl) {
   const S = 'F 登入方式與客服聯絡';
   const line = 'https://lin.ee/synthetic-e2e';
@@ -991,10 +1047,17 @@ async function flowPublicSettings(cdp, baseUrl) {
     await flowFamily(cdp, baseUrl, tokens);
     console.log('--- F：登入方式開關與客服聯絡 ---');
     await flowPublicSettings(cdp, baseUrl);
+    console.log('--- 預約草稿自動儲存與離開提醒 ---');
+    await flowRequesterDraft(cdp, baseUrl);
   } catch (e) {
     record('啟動', `端對端環境無法啟動：${e.message}`, false);
   } finally {
-    if (chrome) { try { chrome.ws.close(); } catch (_) {} chrome.proc.kill('SIGKILL'); }
+    if (chrome) {
+      try { chrome.ws.close(); } catch (_) {}
+      chrome.proc.kill('SIGKILL');
+      // macOS 的 Chrome 輔助行程可能仍持有 stderr，測試結束後主動關閉這條管線。
+      chrome.proc.stderr.destroy();
+    }
     if (server) server.close();
     await db.getPool().end();
     await admin.end();
