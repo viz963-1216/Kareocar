@@ -347,7 +347,7 @@ function scheduledBookingLegs(booking){ return (booking?.legs||[]).filter(l=>l.s
 function pendingBookingLegs(booking){ return (booking?.legs||[]).filter(l=>l.status===BOOKING_LEG_STATUS.PENDING); }
 
 
-function createSafeStorage(kind){
+function createSafeStorage(kind,{retryWrites=false}={}){
   const memory=new Map();
   let nativeStore=null;
   let persistent=true;
@@ -363,6 +363,21 @@ function createSafeStorage(kind){
     fail(error);
     console.warn(`[Storage] ${kind} unavailable; using in-memory fallback.`, error?.name||error);
   }
+  const write=(operation)=>{
+    if(!nativeStore&&!retryWrites)return false;
+    try{
+      const storage=nativeStore||window[kind];
+      operation(storage);
+      nativeStore=storage;
+      persistent=true;
+      lastError=null;
+      return true;
+    }catch(error){
+      writeFailures++;
+      fail(error);
+      return false;
+    }
+  };
   return Object.freeze({
     get persistent(){ return persistent; },
     get lastError(){ return lastError; },
@@ -377,15 +392,11 @@ function createSafeStorage(kind){
     setItem(key,value){
       const k=String(key),v=String(value);
       memory.set(k,v);
-      if(nativeStore){
-        try{nativeStore.setItem(k,v);lastError=null;return true;}catch(error){writeFailures++;fail(error);}
-      }
-      return false;
+      return write(storage=>storage.setItem(k,v));
     },
     removeItem(key){
       const k=String(key);memory.delete(k);
-      if(nativeStore){try{nativeStore.removeItem(k);return true;}catch(error){writeFailures++;fail(error);}}
-      return false;
+      return write(storage=>storage.removeItem(k));
     },
     clear(){
       memory.clear();
@@ -4988,7 +4999,6 @@ let editingRequesterBookingId='';
 let requesterWizardStep=1;
 // 預約的乘車人（本人或家人的服務對象 ID）；空字串代表沿用草稿或本人
 let requesterRecipientChoice='';
-let requesterDraftDirty=false;
 let dispatchTripFilters={quick:'all',driver:'all',vehicle:'all',query:''};
 let selectedCareRecipientId='';
 let pendingOrganizationStatusChange=null;
@@ -5436,10 +5446,12 @@ function navigateToWorkspaceView(nextView){
     showToast('你沒有此頁面的檢視權限');
     return;
   }
-  const saveDraft=currentView==='requester-new'&&nextView!=='requester-new'&&!editingRequesterBookingId&&requesterHasUnsavedDraftOnPage();
-  if(saveDraft){
-    saveRequesterDraftFromDom({markDirty:false});
-    requesterDraftDirty=false;
+  const draft=currentView==='requester-new'&&nextView!=='requester-new'?collectRequesterDraftFromDom():null;
+  const hasDraft=requesterDraftMeaningful(draft);
+  const draftSaved=hasDraft&&ensureRequesterDraftSaved(draft);
+  if(hasDraft&&!draftSaved&&!confirm('預約草稿未能儲存到這個裝置。確定要離開這一頁嗎？')){
+    replaceWorkspaceViewHash(currentView);
+    return;
   }
   currentView=nextView;
   if(currentView==='requester-new'){
@@ -5448,7 +5460,7 @@ function navigateToWorkspaceView(nextView){
   }
   closeModal('mobileMoreModal');
   renderNav(); render();
-  if(saveDraft)showToast('預約草稿已自動保存，可從首頁繼續填寫');
+  if(draftSaved)showToast('預約草稿已自動保存，可從首頁繼續填寫');
 }
 function enhanceResponsiveTables(){
   const mobile=typeof window!=='undefined'&&window.matchMedia?.('(max-width:899px)').matches;
@@ -5637,10 +5649,12 @@ function bookingLegPoolButtons(b){
 function bookingNextLegLabel(b){ const leg=Booking.nextPendingLeg(b);return leg?.label||'行程'; }
 function bookingServiceOrgName(booking){ return Organization.get(booking?.organizationId)?.name||(booking?.claimStatus==='open'?'等待機構承接':booking?.claimStatus==='expired'?'沒有機構承接':'尚未有機構承接'); }
 const REQUESTER_BOOKING_DRAFT_PREFIX='careRideRequesterBookingDraftV2';
+const REQUESTER_BOOKING_DRAFT_MAX_AGE=30*24*60*60*1000;
+const RequesterDraftStore=createSafeStorage('localStorage',{retryWrites:true});
 function requesterDraftKey(){ const userId=Identity.currentUser()?.id||''; return userId?`${REQUESTER_BOOKING_DRAFT_PREFIX}:${userId}`:''; }
 function loadRequesterDraft(){
   const key=requesterDraftKey();if(!key)return null;
-  try{const raw=LocalStore.getItem(key);if(!raw)return null;const d=JSON.parse(raw);if(!d||typeof d!=='object')return null;const age=Date.now()-new Date(d.updatedAt||0).getTime();if(Number.isFinite(age)&&age>30*24*60*60*1000){LocalStore.removeItem(key);return null;}return d;}catch(e){return null;}
+  try{const raw=RequesterDraftStore.getItem(key);if(!raw)return null;const d=JSON.parse(raw);if(!d||typeof d!=='object')return null;const age=Date.now()-new Date(d.updatedAt||0).getTime();if(Number.isFinite(age)&&age>REQUESTER_BOOKING_DRAFT_MAX_AGE){RequesterDraftStore.removeItem(key);return null;}return d;}catch(e){return null;}
 }
 function requesterDraftMeaningful(d){
   if(!d)return false;
@@ -5651,12 +5665,27 @@ function collectRequesterDraftFromDom(){
   const get=id=>$(id)?.value??'';
   return {step:Math.max(1,Math.min(4,Number(requesterWizardStep)||1)),recipientId:requesterRecipientChoice||null,pickupAddress:get('rqPickup').trim(),pickupAccessNote:get('rqPickupAccessNote').trim(),destination:get('rqDestination').trim(),destinationAccessNote:get('rqDestinationAccessNote').trim(),pickupDate:get('rqDate'),pickupTime:get('rqTime'),tripType:get('rqTripType')||'單程',returnDate:get('rqReturnDate'),returnTime:get('rqReturnTime'),aidNeed:get('rqAidNeed'),companions:get('rqCompanions'),specialNeed:get('rqSpecialNeed').trim(),poolingConsent:get('rqPoolingConsent')||'no',splitLegConsent:$('rqSplitLegConsent')?.checked!==false,note:get('rqNote').trim(),updatedAt:nowISO()};
 }
-function saveRequesterDraftFromDom({markDirty=true}={}){
-  if(editingRequesterBookingId)return null;const d=collectRequesterDraftFromDom(),key=requesterDraftKey();if(!d||!key)return null;
-  try{if(requesterDraftMeaningful(d))LocalStore.setItem(key,JSON.stringify(d));else LocalStore.removeItem(key);}catch(e){}
-  if(markDirty)requesterDraftDirty=requesterDraftMeaningful(d);return d;
+function persistRequesterDraft(key,draft){
+  return !!key&&RequesterDraftStore.setItem(key,JSON.stringify(draft));
 }
-function clearRequesterDraft(){const key=requesterDraftKey();if(key){try{LocalStore.removeItem(key);}catch(e){}}requesterDraftDirty=false;requesterRecipientChoice='';}
+function saveRequesterDraftFromDom(){
+  const draft=collectRequesterDraftFromDom(),key=requesterDraftKey();
+  if(!draft||!key)return;
+  if(requesterDraftMeaningful(draft))persistRequesterDraft(key,draft);
+  else RequesterDraftStore.removeItem(key);
+}
+function ensureRequesterDraftSaved(draft){
+  const key=requesterDraftKey();
+  if(!key)return false;
+  // RequesterDraftStore can return an in-memory copy after a failed write.
+  try{
+    const saved=JSON.parse(window.localStorage.getItem(key));
+    if(saved&&Date.now()-Date.parse(saved.updatedAt)<=REQUESTER_BOOKING_DRAFT_MAX_AGE
+        &&Object.keys(draft).every(field=>field==='updatedAt'||saved[field]===draft[field]))return true;
+  }catch{}
+  return persistRequesterDraft(key,draft);
+}
+function clearRequesterDraft(){const key=requesterDraftKey();if(key)RequesterDraftStore.removeItem(key);requesterRecipientChoice='';}
 function requesterDraftSummary(d){
   if(!d)return '';
   const route=[d.pickupAddress||'尚未填上車地址',d.destination||'尚未填目的地'].join(' → '),time=[d.pickupDate||'日期未填',d.pickupTime||'時間未填'].join(' ');
@@ -5694,9 +5723,12 @@ function requesterDraftInlineNotice(){
 }
 function bindRequesterDraftAutosave(){
   if(editingRequesterBookingId)return;
-  ['rqPickup','rqPickupAccessNote','rqDestination','rqDestinationAccessNote','rqDate','rqTime','rqTripType','rqReturnDate','rqReturnTime','rqAidNeed','rqCompanions','rqSpecialNeed','rqPoolingConsent','rqSplitLegConsent','rqNote'].forEach(id=>{const el=$(id);if(!el)return;const handler=()=>saveRequesterDraftFromDom({markDirty:true});el.addEventListener('input',handler);el.addEventListener('change',handler);});
+  ['rqPickup','rqPickupAccessNote','rqDestination','rqDestinationAccessNote','rqDate','rqTime','rqTripType','rqReturnDate','rqReturnTime','rqAidNeed','rqCompanions','rqSpecialNeed','rqPoolingConsent','rqSplitLegConsent','rqNote'].forEach(id=>{
+    const el=$(id);if(!el)return;
+    el.addEventListener('input',saveRequesterDraftFromDom);
+    el.addEventListener('change',saveRequesterDraftFromDom);
+  });
 }
-function requesterHasUnsavedDraftOnPage(){const d=collectRequesterDraftFromDom();return requesterDraftMeaningful(d);}
 
 function requesterHome(){
   const u=Identity.currentUser(),rows=requesterBookingsRows(),pending=rows.filter(b=>['pending','partially_scheduled'].includes(b.status)).length,scheduled=rows.filter(b=>b.status==='scheduled').length,next=[...rows].filter(b=>{const dt=Booking.dateTime(b);return ['pending','partially_scheduled','scheduled'].includes(b.status)&&!!dt&&dt>=new Date();}).sort((a,b)=>(Booking.dateTime(a)?.getTime()??Number.MAX_SAFE_INTEGER)-(Booking.dateTime(b)?.getTime()??Number.MAX_SAFE_INTEGER))[0];
@@ -7084,7 +7116,7 @@ function goRequesterWizardStep(next){
   const target=Math.max(1,Math.min(4,Number(next)||1));
   if(target>requesterWizardStep&& !requesterWizardValidateStep(requesterWizardStep))return;
   requesterWizardStep=target;
-  if(!editingRequesterBookingId)saveRequesterDraftFromDom({markDirty:true});
+  if(!editingRequesterBookingId)saveRequesterDraftFromDom();
   document.querySelectorAll('[data-wizard-panel]').forEach(panel=>panel.classList.toggle('active',Number(panel.dataset.wizardPanel)===target));
   document.querySelectorAll('[data-wizard-go]').forEach(btn=>{const n=Number(btn.dataset.wizardGo);btn.classList.toggle('active',n===target);btn.classList.toggle('done',n<target);btn.disabled=n>target+1;btn.setAttribute('aria-disabled',btn.disabled?'true':'false');const num=btn.querySelector('.num');if(num)num.textContent=n<target?'✓':String(n);});
   if(target===4)refreshRequesterWizardReview();
@@ -7096,19 +7128,25 @@ function selectRequesterRider(recipientId){
   if(!d||!next)return;
   if(!d.pickupAddress||(before&&d.pickupAddress===CareRecipient.defaultPickupAddress(before)))d.pickupAddress=CareRecipient.defaultPickupAddress(next)||'';
   requesterRecipientChoice=next.id;d.recipientId=next.id;
-  const key=requesterDraftKey();if(key){try{LocalStore.setItem(key,JSON.stringify(d));}catch(e){}}
+  persistRequesterDraft(requesterDraftKey(),d);
   render();
 }
 function bindRequesterWizardEvents(){
   document.querySelectorAll('[data-recipient-choice]').forEach(btn=>btn.addEventListener('click',()=>{if(btn.dataset.recipientChoice)selectRequesterRider(btn.dataset.recipientChoice);}));
-  $('rqAddFamilyBtn')?.addEventListener('click',()=>{saveRequesterDraftFromDom({markDirty:true});openFamilyEditor('',recipient=>{if(recipient)selectRequesterRider(recipient.id);});});
+  $('rqAddFamilyBtn')?.addEventListener('click',()=>{saveRequesterDraftFromDom();openFamilyEditor('',recipient=>{if(recipient)selectRequesterRider(recipient.id);});});
   document.querySelectorAll('.wizard-next-btn').forEach(btn=>btn.addEventListener('click',()=>goRequesterWizardStep(btn.dataset.next)));
   document.querySelectorAll('.wizard-prev-btn').forEach(btn=>btn.addEventListener('click',()=>goRequesterWizardStep(btn.dataset.prev)));
   document.querySelectorAll('[data-wizard-go]').forEach(btn=>btn.addEventListener('click',()=>{const n=Number(btn.dataset.wizardGo);if(n<=requesterWizardStep||n===requesterWizardStep+1)goRequesterWizardStep(n);}));
   refreshRequesterWizardReview();
   bindRequesterDraftAutosave();
 }
-if(typeof window!=='undefined')window.addEventListener('beforeunload',e=>{if(currentView!=='requester-new'||editingRequesterBookingId||!requesterHasUnsavedDraftOnPage())return;saveRequesterDraftFromDom({markDirty:false});e.preventDefault();e.returnValue='';});
+if(typeof window!=='undefined')window.addEventListener('beforeunload',event=>{
+  if(currentView!=='requester-new'||!Identity.currentUser())return;
+  const draft=collectRequesterDraftFromDom();
+  if(!requesterDraftMeaningful(draft)||ensureRequesterDraftSaved(draft))return;
+  event.preventDefault();
+  event.returnValue=true;
+});
 
 function enhanceStaticAccessibility(){
   document.querySelectorAll('.icon-btn[data-close]').forEach(btn=>{if(!btn.getAttribute('aria-label'))btn.setAttribute('aria-label','關閉視窗');});
@@ -7170,7 +7208,7 @@ function bindViewEvents(){
     if(!cloudRefresh?.ok){render();showToast(`接案已完成，但完整履約資訊重新載入失敗：${cloudRefresh?.error||'請重新整理'}`);return;}
     render();showToast(`已由 ${result.organization.name} 接案，完整履約資訊已解鎖`);
   }));
-  $('requesterResumeDraftBtn')?.addEventListener('click',()=>{const d=loadRequesterDraft();editingRequesterBookingId='';requesterWizardStep=Math.max(1,Math.min(4,Number(d?.step)||1));requesterDraftDirty=false;currentView='requester-new';renderNav();render();});
+  $('requesterResumeDraftBtn')?.addEventListener('click',()=>{const d=loadRequesterDraft();editingRequesterBookingId='';requesterWizardStep=Math.max(1,Math.min(4,Number(d?.step)||1));currentView='requester-new';renderNav();render();});
   $('requesterDiscardDraftHomeBtn')?.addEventListener('click',()=>{if(!confirm('確定捨棄這筆尚未送出的預約草稿？'))return;clearRequesterDraft();render();showToast('預約草稿已捨棄');});
   $('requesterDiscardDraftBtn')?.addEventListener('click',()=>{if(!confirm('確定捨棄這筆尚未送出的預約草稿？'))return;clearRequesterDraft();requesterWizardStep=1;render();showToast('預約草稿已捨棄');});
   $('requesterQuickBookBtn')?.addEventListener('click',()=>{editingRequesterBookingId='';currentView='requester-new';requesterWizardStep=1;renderNav();render();});
