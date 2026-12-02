@@ -4,6 +4,7 @@
 // 預約與行程的狀態轉換與伺服器共用同一份：js/lifecycle.js（index.html 在本檔之前載入）。
 // 放在最外層：本檔的程式分在多個區塊裡，宣告在區塊內的話其他區塊看不到。
 const LIFECYCLE = window.CareRideLifecycle;
+const TRIP_QUEUE_SETTLED_STATUSES=Object.freeze(['synced','rejected']);
 
 // 放在最外層，理由同上：預約畫面、調度畫面與建立行程的停靠點都在不同區塊裡用到。
 // 替家人預約時，需求者是聯絡人（伺服器依登入者寫入 contacts.requester）；替自己預約時沒有。
@@ -1050,8 +1051,45 @@ function normalizeLoadedIds_(collections){
   return out;
 }
 
+function mergeDriverWorkspace(db, collections, scope, initialRevisions){
+  const pending=(db.tripOfflineQueue||[]).filter(change=>!TRIP_QUEUE_SETTLED_STATUSES.includes(change.status));
+  const pendingTripIds=new Set(pending.map(change=>change.tripId));
+  const localTrips=new Map(db.trips.map(trip=>[trip.id,trip]));
+  const keepLocalIds=new Set();
+  const trips=collections.trips.map(trip=>{
+    const local=localTrips.get(trip.id);
+    if(local&&local.revision>trip.revision&&(pendingTripIds.has(trip.id)||local.revision>initialRevisions.get(trip.id))){
+      keepLocalIds.add(trip.id);
+      return local;
+    }
+    return trip;
+  });
+  // 選別天時，背景同步仍須能找到前一天尚未送出的行程。
+  const driverIds=new Set(collections.drivers.map(driver=>driver.id));
+  for(const trip of localTrips.values()){
+    if(trip.organizationId===scope.organizationId&&driverIds.has(trip.driverId)
+        &&trip.date!==scope.date&&pendingTripIds.has(trip.id)){
+      trips.push(trip);
+      keepLocalIds.add(trip.id);
+    }
+  }
+  const tripIds=new Set(trips.map(trip=>trip.id));
+  const pendingIssueIds=new Set(pending.filter(change=>change.mutationType==='trip_issue_reported').map(change=>change.referenceId));
+  db.trips=trips;
+  db.drivers=collections.drivers;
+  db.vehicles=collections.vehicles;
+  for(const name of ['issues','tripEvents']){
+    const rows=new Map(collections[name].map(row=>[row.id,row]));
+    for(const row of db[name]){
+      if(!rows.has(row.id)&&(keepLocalIds.has(row.tripId)||(name==='issues'&&tripIds.has(row.tripId)&&pendingIssueIds.has(row.id))))rows.set(row.id,row);
+    }
+    db[name]=[...rows.values()];
+  }
+}
+
 const AppStateDatabase={
   lastLoadedAt:null,
+  loadSequence:0,
   recordLoadError_(message){
     store.mutate(db=>{db.integration={...(db.integration||{}),lastSyncStatus:'載入失敗',lastSyncDetails:[message]};},{remote:false,reason:'state_load_error'});
   },
@@ -1064,44 +1102,62 @@ const AppStateDatabase={
     }
     const token=(typeof window.hasBackendSession==='function'&&window.hasBackendSession()?'cookie':'');
     if(!token){this.recordLoadError_('尚未登入');return {ok:false,error:'尚未登入',details:['尚未登入']};}
+    const workspace=driverWorkspaceScope();
+    const context=stateReadContext();
+    const sequence=++this.loadSequence;
+    const isCurrent=()=>(!workspace||sequence===this.loadSequence)&&context===stateReadContext()&&window.hasBackendSession();
+    const params=workspace?new URLSearchParams({workspace:'driver',...workspace}):null;
+    const initialRevisions=workspace?new Map(store.state.trips.map(trip=>[trip.id,trip.revision])):null;
     try{
-      const response=await (window.apiFetch||fetch)('/api/v2/state-load',{
+      const response=await (window.apiFetch||fetch)('/api/v2/state-load'+(params?'?'+params:''),{
         method:'GET',
         headers:{'Accept':'application/json'},
         credentials:'same-origin',cache:'no-store'
       });
       const result=await response.json().catch(()=>null);
+      if(!isCurrent())return {ok:false,stale:true};
       if(!response.ok||!result?.ok){
         const message=result?.error?.message||`載入失敗（HTTP ${response.status}）`;
+        if(workspace&&response.status===403){
+          store.mutate(db=>{
+            for(const name of ['trips','drivers','vehicles','issues','tripEvents'])db[name]=[];
+          },{remote:false,reason:'driver_workspace_access_changed'});
+        }
         this.recordLoadError_(message);
         if(!silent)showToast(message);
         return {ok:false,error:message,details:[message],code:result?.error?.code};
       }
       const collections=normalizeLoadedIds_(result.data?.collections||{});
+      const scoped=result.data?.driverWorkspace;
       const details=Object.entries(result.data?.counts||{}).map(([k,v])=>`${k} ${v} 筆`);
       // remote:false 很重要：這是「從伺服器拿回來的資料」，不是使用者的變更，
       // 不能再被 diff 成待送出的異動排隊送回伺服器。
       store.mutate(db=>{
-        AUTHORITATIVE_STATE_COLLECTIONS.forEach(name=>{
-          if(Array.isArray(collections[name]))db[name]=collections[name];
-          else if(!Array.isArray(db[name]))db[name]=[];
-        });
-        // 通知是伺服器唯讀的集合（#25）：不在寫入佇列裡，但要從伺服器載入
-        db.notifications=Array.isArray(collections.notifications)?collections.notifications:[];
-        // 補助規則版本與試算也是伺服器唯讀（#23）：由 benefit-ruleset／benefit-assess 端點寫入
-        ['benefitRulesets','benefitRulesetEvents','benefitAssessments','benefitAuthorizations','benefitAuthorizationEvents','benefitLedger','deletionRequests','benefitSourceFetches','ltcContracts'].forEach(name=>{db[name]=Array.isArray(collections[name])?collections[name]:[];});
-        db.demandPool=Array.isArray(result.data?.pool)?result.data.pool:[];
+        if(scoped){
+          mergeDriverWorkspace(db,collections,workspace,initialRevisions);
+        }else{
+          AUTHORITATIVE_STATE_COLLECTIONS.forEach(name=>{
+            if(Array.isArray(collections[name]))db[name]=collections[name];
+            else if(!Array.isArray(db[name]))db[name]=[];
+          });
+          // 通知和補助等是伺服器唯讀的集合。
+          db.notifications=Array.isArray(collections.notifications)?collections.notifications:[];
+          ['benefitRulesets','benefitRulesetEvents','benefitAssessments','benefitAuthorizations','benefitAuthorizationEvents','benefitLedger','deletionRequests','benefitSourceFetches','ltcContracts'].forEach(name=>{db[name]=Array.isArray(collections[name])?collections[name]:[];});
+          db.demandPool=Array.isArray(result.data?.pool)?result.data.pool:[];
+        }
         db.integration={...(db.integration||{}),lastSyncStatus:result.data?.truncated?'部分資料已載入':'同步完成',
                         lastSyncDetails:result.data?.truncated?['資料量達到上限，目前僅載入部分資料。']:[],
                         lastSyncCounts:result.data?.counts||{},
                         lastSyncAt:result.data?.loadedAt||nowISO(),source:'postgres'};
       },{remote:false,reason:'state_load'});
       this.lastLoadedAt=result.data?.loadedAt||nowISO();
-      this.consent=result.data?.consent||null;this.platformSettings=result.data?.platformSettings||null;
+      this.consent=result.data?.consent||null;
+      if(!scoped)this.platformSettings=result.data?.platformSettings||null;
       if(typeof ensureConsent_==='function'&&typeof setTimeout==='function')setTimeout(()=>{try{ensureConsent_();}catch{}},0);
       if(result.data?.truncated)console.warn('[StateLoad] 資料量達到上限，只載入了一部分');
       return {ok:true,details,counts:result.data?.counts||{}};
     }catch(error){
+      if(!isCurrent())return {ok:false,stale:true};
       const message=`載入正式資料失敗：${error?.message||error}`;
       this.recordLoadError_(message);
       if(!silent)showToast(message);
@@ -2962,7 +3018,6 @@ async function cleanupProofBlobStorageP2(){
     return {ok:true,deleted,protectedLocal};
   }catch(error){return {ok:false,deleted:0,protectedLocal:0,error:String(error?.message||error)};}
 }
-const TRIP_QUEUE_SETTLED_STATUSES=Object.freeze(['synced','rejected']);
 // 行程離線佇列的同步轉接器。
 //
 // 司機執行自己的行程：每個指令（完成停靠點、返回上一步、服務證明、定位、異常）
@@ -4942,6 +4997,7 @@ let optimizerObjectiveProfile='balanced';
 let kpiDate=dateKey();
 let clockTimer=null;
 let bookingExpiryTimer=null;
+let lastRenderedDriverReadContext=null;
 let pendingProofLocation=null;
 let pendingProofPhoto=null;
 
@@ -4958,6 +5014,17 @@ function preferredOperationalDate(){
   return dates.find(d=>d>=today)||dates[dates.length-1]||today;
 }
 function driverOperationalDate(){ return selectedTripDate||preferredOperationalDate(); }
+function driverWorkspaceScope(){
+  if(role()!=='driver'||!['driver-home','driver-trips','driver-kpi'].includes(currentView))return null;
+  return {organizationId:orgId(),date:currentView==='driver-kpi'?kpiDate:driverOperationalDate()};
+}
+function stateReadContext(){
+  return JSON.stringify([Identity.currentUser()?.id,orgId(),role(),driverWorkspaceScope()?.date]);
+}
+async function refreshWorkspace(){
+  const result=await AppStateDatabase.loadAll({silent:true});
+  if(!result.stale&&applyIdentityContext()){ renderNav(); render(); }
+}
 const statusPill=(status)=>{const cls=status==='completed'?'green':status==='in_progress'?'blue':status==='interrupted'?'purple':status==='cancelled'||status==='aborted'?'red':'yellow',symbol=status==='completed'?'✓':status==='cancelled'||status==='aborted'?'×':status==='interrupted'?'!':status==='in_progress'?'●':'○';return `<span class="pill ${cls}"><span class="status-symbol" aria-hidden="true">${symbol}</span>${STATUS_LABELS[status]||status}</span>`;};
 const bookingStatusPill=(status)=>{const cls=status==='scheduled'?'green':status==='partially_scheduled'?'blue':status==='rejected'||status==='cancelled'||status==='expired'?'gray':'yellow',symbol=status==='scheduled'?'✓':status==='rejected'||status==='cancelled'||status==='expired'?'×':status==='partially_scheduled'?'●':'○',label=({pending:'待處理',partially_scheduled:'部分已排車',scheduled:'全部已排車',rejected:'已婉拒',cancelled:'已取消',expired:'已過期'})[status]||status;return `<span class="pill ${cls}"><span class="status-symbol" aria-hidden="true">${symbol}</span>${label}</span>`;};
 const BOOKING_STATE_LABELS_UI=Object.freeze({open:'公開待接',claimed:'已接案',partially_scheduled:'部分已排車',scheduled:'全部已排車',rejected:'已婉拒',cancelled:'已取消',expired:'已過期'});
@@ -4973,13 +5040,29 @@ function openBookingAction(action,bookingId){
 function bookingEventDetail(e){
   const parts=[]; if(e.fromState||e.toState)parts.push(`${BOOKING_STATE_LABELS_UI[e.fromState]||e.fromState||'—'} → ${BOOKING_STATE_LABELS_UI[e.toState]||e.toState||'—'}`); if(e.metadata?.label)parts.push(`Leg：${e.metadata.label}`); if(e.metadata?.revisionNo!==undefined)parts.push(`Revision ${e.metadata.revisionNo}`); if(Array.isArray(e.metadata?.changedFields)&&e.metadata.changedFields.length)parts.push(`修改：${e.metadata.changedFields.join('、')}`); if(e.metadata?.commercialSnapshotId)parts.push(`商業快照：${e.metadata.commercialSnapshotId}`); if(e.eventType==='duplicate_detected'){if(e.metadata?.score!==undefined)parts.push(`重複信心 ${e.metadata.score}/100`);if(Array.isArray(e.metadata?.reasons)&&e.metadata.reasons.length)parts.push(`判定：${e.metadata.reasons.join('、')}`);}  if(e.reasonCode)parts.push(`原因：${Booking.reasonText(e.reasonCode,e.reasonText)}`); else if(e.reasonText)parts.push(e.reasonText); if(e.organizationId)parts.push(`機構：${Organization.get(e.organizationId)?.name||e.organizationId}`); if(e.tripId)parts.push(`Trip：${e.tripId}`); if(e.bookingVersion)parts.push(`v${e.bookingVersion}`); return parts.join('・');
 }
+function bookingTripMilestones(bookingId){
+  if(!Identity.can('trip.manage'))return [];
+  const rows=[];
+  for(const trip of store.state.trips){
+    if(trip.organizationId!==orgId()||!(trip.bookingId===bookingId||trip.bookingIds?.includes(bookingId)))continue;
+    for(const event of Trip.eventHistory(trip.id,{includeCorrected:false})){
+      const label=event.eventType==='trip_resource_assigned'?'改派司機或車輛':
+        event.eventType==='trip_resource_handed_over'?'行程交接':
+        event.eventType==='trip_state_transitioned'&&event.metadata?.to==='completed'?'行程完成':'';
+      if(label)rows.push({label,at:event.at,actorUserId:event.actorUserId,code:trip.code});
+    }
+  }
+  return rows.sort((a,b)=>new Date(b.at)-new Date(a.at));
+}
 function openBookingHistory(bookingId){
   const userId=Identity.currentUser()?.id;if(!Booking.canReadEvents(bookingId,userId)){showToast('你沒有查看此預約異動歷史的權限');return;}
   const b=Booking.get(bookingId),rows=Booking.events(bookingId,userId),revisions=Booking.revisions(bookingId,userId),snapshots=[...(b?.commercialSnapshots||[])].sort((a,b)=>new Date(b.capturedAt)-new Date(a.capturedAt));$('bookingHistoryContext').textContent=`${b?.pickupDate||''} ${b?.pickupTime||''}｜${b?.name||'預約'}`;
   const eventHtml=rows.map(e=>`<div class="list-item"><div class="list-item-head"><div><h4>${escapeHTML(Booking.eventLabel(e.eventType))}</h4><p>${formatDateTime(e.createdAt)}・操作者：${escapeHTML(Booking.eventActorName(e.actorUserId))}<br>${escapeHTML(bookingEventDetail(e))}</p></div><span class="pill ${e.eventType==='cancelled'||e.eventType==='rejected'||e.eventType==='expired'?'gray':e.eventType==='released'?'yellow':'blue'}">${escapeHTML(({booking:'預約',system:'系統',google_sheet:'試算表匯入',import:'匯入',requester:'需求者'})[e.source]||'系統')}</span></div></div>`).join('')||'<div class="empty">目前沒有預約事件</div>';
   const revisionHtml=revisions.length?`<div class="issue-category-title">預約修訂歷史</div>${revisions.map(r=>`<div class="list-item"><h4>修訂版 ${r.revisionNo}</h4><p>${formatDateTime(r.createdAt)}・${escapeHTML(r.reasonText||'修改預約')}<br>修改欄位：${escapeHTML((r.changedFields||[]).join('、')||'—')}<br>修改前版本：${r.snapshot?.bookingVersion||'—'}</p></div>`).join('')}`:'';
   const snapshotHtml=`<div class="issue-category-title">報價快照</div>${snapshots.map(x=>`<div class="list-item"><div class="list-item-head"><div><h4>預約版本 ${x.bookingVersion}・${'商業快照'}</h4><p>${formatDateTime(x.capturedAt)}<br>報價：${x.quote?.estimatedFare!=null?`新臺幣 ${Number(x.quote.estimatedFare).toLocaleString('zh-TW')} 元`:escapeHTML(({ruleset_required:'待載入規則',estimated:'已估算',unavailable:'無法估算'})[x.quote?.status]||'待載入規則')}<br><span class="muted">定價規則集：${escapeHTML(x.quote?.pricingRulesetVersion||'未載入')}</span></p></div><span class="pill purple">不可變更</span></div></div>`).join('')||'<div class="empty">目前沒有商業快照</div>'}`;
-  $('bookingHistoryList').innerHTML=eventHtml+revisionHtml+snapshotHtml;openModal('bookingHistoryModal');
+  const milestones=bookingTripMilestones(bookingId);
+  const tripHtml=milestones.length?`<div class="issue-category-title">接送行程歷程</div>${milestones.map(event=>`<div class="list-item"><h4>${escapeHTML(event.label)}</h4><p>${formatDateTime(event.at)}・${escapeHTML(event.code||'')}${event.actorUserId?`・${escapeHTML(Booking.eventActorName(event.actorUserId))}`:''}</p></div>`).join('')}`:'';
+  $('bookingHistoryList').innerHTML=eventHtml+tripHtml+revisionHtml+snapshotHtml;openModal('bookingHistoryModal');
 }
 async function confirmBookingAction(){
   const action=$('bookingActionType').value,bookingId=$('bookingActionBookingId').value,reasonCode=$('bookingActionReasonCode').value,reasonText=$('bookingActionReasonText').value.trim(),userId=Identity.currentUser()?.id;
@@ -5070,6 +5153,7 @@ function applyIdentityContext(){
   return true;
 }
 function switchOrganization(organizationId){
+  const wasDriver=role()==='driver';
   const previousView=currentView;
   const result=Identity.switchOrganization(organizationId);
   if(!result.ok){ showToast(result.error); renderOrganizationSwitcher(); return; }
@@ -5078,6 +5162,7 @@ function switchOrganization(organizationId){
   if(Identity.isSuperAdmin()&&previousView==='platform-members') currentView='platform-members';
   else currentView=canView(previousView)?previousView:(visibleNavs()[0]?.id||'');
   renderNav(); render();
+  if(wasDriver!==(role()==='driver'))void refreshWorkspace();
   showToast(`已切換至 ${result.organization?.name||'機構'}`);
 }
 
@@ -5293,13 +5378,20 @@ async function login(){
 async function logout(){ const actor=authoritativeCurrentActor_();let flushed={ok:true};try{flushed=await store.flushAuthoritative?.()||{ok:true};}catch(error){flushed={ok:false,error};}if(!flushed.ok&&actor)authoritativeDiscardActorQueue_(actor);Identity.logout();clearProductionSensitiveCache_();clearInterval(clockTimer);clearInterval(bookingExpiryTimer);document.body.classList.remove('driver-mode');$('appShell').classList.add('hidden');$('loginScreen').classList.remove('hidden');if(!flushed.ok)showToast('尚未由伺服器確認的異動已丟棄，避免未同步資料殘留在此裝置');}
 function setupApp(){
   if(!applyIdentityContext()){ logout(); return; }
+  lastRenderedDriverReadContext=null;
   Booking.expireStaleOpen({source:'app_setup'});
   selectedTripDate=preferredOperationalDate();selectedCalendarMonth=selectedTripDate.slice(0,7);optimizerDate=selectedTripDate;kpiDate=selectedTripDate;
   const requestedView=requestedWorkspaceView();
   currentView=canView(requestedView)?requestedView:(visibleNavs()[0]?.id||'');
   renderNav(); render(); updateSyncUI();
   clearInterval(clockTimer);clearInterval(bookingExpiryTimer); clockTimer=setInterval(()=>{ if(Identity.can('trip.read_own')&&currentView==='driver-home') updateDriverClock(); },1000);
-  bookingExpiryTimer=setInterval(()=>{const result=Booking.expireStaleOpen({source:'expiry_timer'});if(result.count>0)render();},60000);
+  bookingExpiryTimer=setInterval(()=>{
+    if(driverWorkspaceScope()){
+      if(document.visibilityState==='visible'&&navigator.onLine!==false&&!document.querySelector('.modal.open'))void refreshWorkspace();
+      return;
+    }
+    const result=Booking.expireStaleOpen({source:'expiry_timer'});if(result.count>0)render();
+  },60000);
 }
 function navGroupMeta(nav){
   const id=nav?.id||'';
@@ -5435,6 +5527,10 @@ function render(){
   $('retryCurrentViewBtn')?.addEventListener('click',()=>render()); bindViewEvents(); bindRequesterWizardEvents(); bindInlineViewJumps(); enhanceResponsiveTables(); enhanceStaticAccessibility(); updateSyncUI(); if(Identity.can('trip.read_own')&&currentView==='driver-home') updateDriverClock();
   lastRenderedView=currentView;
   if(keep)restoreViewContext_(keep);
+  const driverReadContext=currentRoleClass==='driver'?stateReadContext():null;
+  const changedDriverView=driverReadContext&&lastRenderedDriverReadContext&&driverReadContext!==lastRenderedDriverReadContext;
+  lastRenderedDriverReadContext=driverReadContext;
+  if(changedDriverView)void refreshWorkspace();
 }
 
 function renderKpiCards(k){
@@ -5880,7 +5976,20 @@ function accountView(){
   if(!u)return body;
   const contact=supportContactHtml(),supportCard=contact?`<section class="card" id="supportContactCard"><div class="card-head"><h3>聯絡客服</h3></div>${contact}</section>`:'';
   return body+(['owner','dispatcher'].includes(role())?ltcContractsAccountCard_():'')+loginMethodsCard_()+systemReportAccountCard()+(Identity.isSuperAdmin()?'':orgApplicationCard()+deletionRequestCard())+supportCard
-    +`${appVersionNote()}<button type="button" class="btn outline block account-logout-btn">登出</button>`;
+    +`<button type="button" class="btn outline block" id="openOperationsGuideBtn" aria-haspopup="dialog">操作指引</button>${appVersionNote()}<button type="button" class="btn outline block account-logout-btn">登出</button>`;
+}
+async function openOperationsGuide(){
+  const input=$('operationsGuideInput'),results=$('operationsGuideResults');
+  input.value='';
+  results.textContent='正在載入操作指引…';
+  openModal('operationsGuideModal');
+  try{
+    const {renderOperationsGuide}=await import('./operations-guide.js');
+    input.oninput=()=>renderOperationsGuide(input.value,results);
+    renderOperationsGuide(input.value,results);
+  }catch(error){
+    results.textContent='操作指引暫時無法載入，請稍後重新開啟。';
+  }
 }
 // 刪除帳號與個資申請（#26）：由平台管理者處理；核准後預約與行程匿名化、帳號停用
 const DELETION_STATUS_LABELS=Object.freeze({pending:'處理中',cancelled:'已撤回',rejected:'已駁回',completed:'已完成'});
@@ -6907,7 +7016,15 @@ function renderTripHistoryModalContent(){
   const snapshotHtml=snap?`<div class="list-item"><div class="list-item-head"><div><h4>目前行程執行快照 #${snap.sequence}</h4><p>${formatDateTime(snap.capturedAt)}・來源：${escapeHTML(({snapshot:'系統快照',trip_started:'行程開始',correction:'修正',handover:'資源交接'})[snap.source]||'系統快照')}<br>預約：${escapeHTML((snap.passengers||[]).map(p=>`${p.name} 版本 ${p.bookingVersion??'—'}`).join('、')||'手動乘客')}<br>當下資源：${escapeHTML(snap.resources?.driver?.name||'—')}／${escapeHTML(snap.resources?.vehicle?.plate||'—')}<br>實際關鍵績效指標：準時率 ${metrics?.onTimeRate??'—'}${metrics?.onTimeRate!==null?'%':''}・乘客等待 ${metrics?.avgPassengerWaitMinutes??'—'} 分・司機等候 ${metrics?.avgDriverWaitMinutes??'—'} 分・實際行程 ${metrics?.actualDurationMinutes??'—'} 分<br>里程：${escapeHTML(distanceText)}</p></div><span class="pill purple">不可變更</span></div></div>`:'';
   const eventHtml=`<div class="list-item"><div class="list-item-head"><div><h4>行程事件</h4><p>${query?`搜尋結果 ${rows.length} 筆`:`共 ${allRows.length} 筆`}・目前顯示 ${pageRows.length} 筆</p></div><span class="pill blue">頁 ${tripHistoryUiState.eventPage}/${pageCount}</span></div></div>`+(pageRows.map(e=>{const actor=store.state.users.find(u=>u.id===e.actorUserId),corrected=correctedTargets.has(e.id);return `<div class="list-item ${corrected?'issue-card resolved':''}"><div class="list-item-head"><div><h4>${escapeHTML(tripEventLabel(e))}</h4><p>#${e.sequence}・${formatDateTime(e.at)}・操作者：${escapeHTML(actor?.name||'系統')}<br>${escapeHTML(tripEventDetail(e))}${e.stepId?`<br>Stop：${escapeHTML(e.stepId)}`:''}</p></div><span class="pill ${e.isCorrection?'purple':corrected?'gray':'blue'}">${e.isCorrection?'Correction':corrected?'已被修正':'有效'}</span></div></div>`;}).join('')||'<div class="empty">沒有符合條件的行程事件</div>');
   const proofHtml=allProofs.length?`<div class="list-item"><div class="list-item-head"><div><h4>服務證明</h4><div class="list">${proofRows.map(p=>`<div><p>#${p.sequence} ${escapeHTML(p.receiverName)}（${escapeHTML(({passenger:'乘客本人',family:'家屬',care_staff:'機構／照護人員',medical_staff:'醫療院所人員',other:'其他'})[p.receiverRole]||'其他')}）・${formatDateTime(p.capturedAt)}・<span class="pill ${p.status==='superseded'?'gray':'green'}">${p.status==='superseded'?'已被修正':'有效'}</span>${p.supersededAt?`・修正 ${formatDateTime(p.supersededAt)}`:''}${p.gps?`・定位 ${Number(p.gps.lat).toFixed(5)}, ${Number(p.gps.lng).toFixed(5)}`:''}</p>${p.photo?`<button class="btn outline sm proof-photo-view-btn" data-trip="${trip.id}" data-proof="${p.id}" type="button">查看照片</button>`:''}</div>`).join('')||'<div class="small muted">此搜尋條件沒有服務證明</div>'}</div>${allProofs.some(p=>p.photo)?`<div class="small muted" style="margin-top:6px">照片使用二進位物件／物件參照儲存；仍被行程引用且尚未遠端備份的本機二進位物件不會被保留政策自動刪除。</div>`:''}</div><span class="pill green">append-only</span></div></div>`:'';
-  $('tripHistoryList').innerHTML=snapshotHtml+proofHtml+eventHtml;
+  const userId=Identity.currentUser()?.id;
+  const bookingIds=Identity.can('trip.manage')&&trip.organizationId===orgId()
+    ? [...new Set([trip.bookingId,...(trip.bookingIds||[])].filter(id=>id&&Booking.canReadEvents(id,userId)))]
+    : [];
+  const bookingLinks=bookingIds.length?`<div class="list-item"><h4>相關預約</h4><div class="item-actions">${bookingIds.map(id=>`<button type="button" class="btn outline sm linked-booking-history-btn" data-booking="${escapeHTML(id)}">${escapeHTML(Booking.get(id)?.name||id)}的預約歷程</button>`).join('')}</div></div>`:'';
+  $('tripHistoryList').innerHTML=bookingLinks+snapshotHtml+proofHtml+eventHtml;
+  $('tripHistoryList').querySelectorAll('.linked-booking-history-btn').forEach(button=>button.addEventListener('click',()=>{
+    closeModal('tripHistoryModal');openBookingHistory(button.dataset.booking);
+  }));
   $('tripHistoryPrevBtn').disabled=tripHistoryUiState.eventPage<=1;$('tripHistoryNextBtn').disabled=tripHistoryUiState.eventPage>=pageCount;$('tripHistoryPageInfo').textContent=`事件 ${tripHistoryUiState.eventPage} / ${pageCount}・${rows.length} 筆`;
   const proofPager=$('tripHistoryProofPager');if(proofPager){proofPager.style.display=filteredProofs.length>proofPageSize?'flex':'none';$('tripProofPrevBtn').disabled=tripHistoryUiState.proofPage<=1;$('tripProofNextBtn').disabled=tripHistoryUiState.proofPage>=proofPageCount;$('tripProofPageInfo').textContent=`服務證明 ${tripHistoryUiState.proofPage} / ${proofPageCount}・${filteredProofs.length} 份`;}
   document.querySelectorAll('#tripHistoryModal .proof-photo-view-btn').forEach(btn=>btn.addEventListener('click',()=>openProofPhoto(btn.dataset.trip,btn.dataset.proof)));
@@ -6999,6 +7116,7 @@ function enhanceStaticAccessibility(){
   document.querySelectorAll('.modal').forEach(modal=>{modal.setAttribute('role','dialog');modal.setAttribute('aria-modal','true');});
 }
 function bindViewEvents(){
+  $('openOperationsGuideBtn')?.addEventListener('click',openOperationsGuide);
   $('benefitQuickRecipient')?.addEventListener('change',e=>{Object.assign(benefitQuickUiState,{recipientId:e.target.value||'',cmsLevel:'',identityCategory:'general',transportationApproved:'',touched:false});render();});
   $('benefitQuickCms')?.addEventListener('input',e=>{benefitQuickUiState.cmsLevel=e.target.value||'';benefitQuickUiState.touched=true;});
   $('benefitQuickIdentity')?.addEventListener('change',e=>{benefitQuickUiState.identityCategory=e.target.value||'general';benefitQuickUiState.touched=true;});
@@ -7270,7 +7388,7 @@ $('tripProofNextBtn')?.addEventListener('click',()=>{tripHistoryUiState.proofPag
 document.querySelectorAll('.issue-option').forEach(btn=>btn.addEventListener('click',()=>{const t=Trip.nextForDriver(currentDriver()?.id,driverOperationalDate());if(!t){showToast('此營運日沒有執行中行程');return;}const result=Trip.reportIssue({tripId:t.id,driverId:currentDriver().id,type:btn.dataset.type,note:$('issueNote').value.trim(),actorUserId:Identity.currentUser()?.id});if(!result.ok){showToast(result.error);return;}closeModal('issueModal');render();showToast('異常已送至調度');}));
 $('submitCustomIssueBtn')?.addEventListener('click',()=>{const type=$('issueCustomType').value.trim(),t=Trip.nextForDriver(currentDriver()?.id,driverOperationalDate());if(!type){showToast('請輸入異常名稱');return;}if(!t){showToast('此營運日沒有執行中行程');return;}const result=Trip.reportIssue({tripId:t.id,driverId:currentDriver().id,type:`其他：${type}`,note:$('issueNote').value.trim(),actorUserId:Identity.currentUser()?.id});if(!result.ok){showToast(result.error);return;}closeModal('issueModal');render();showToast('異常已送至調度');});
 $('saveTripBtn')?.addEventListener('click',saveNewTrip); $('saveAssignBtn')?.addEventListener('click',saveAssign); $('saveHandoverBtn')?.addEventListener('click',saveHandoverTrip); $('confirmFormalTripCorrectionBtn')?.addEventListener('click',confirmFormalTripCorrection); $('confirmResolveTripIssueBtn')?.addEventListener('click',confirmResolveTripIssue); $('saveVehicleBtn')?.addEventListener('click',saveVehicle); $('confirmVehicleLifecycleBtn')?.addEventListener('click',confirmVehicleLifecycle); $('saveCareRecipientBtn')?.addEventListener('click',saveCareRecipient); $('saveCareRecipientRelationBtn')?.addEventListener('click',saveCareRecipientRelation);
-window.addEventListener('online',async()=>{const r=await Trip?.syncOfflineQueue?.();updateSyncUI();if(r?.synced)showToast(`網路已恢復，${r.synced} 筆離線行程操作已由同步轉接器處理（${r.mode||'備援'}）`);if(currentView==='driver-home'||currentView==='driver-trips')render();});window.addEventListener('offline',()=>{updateSyncUI();if(currentView==='driver-home'||currentView==='driver-trips')render();});
+window.addEventListener('online',async()=>{const r=await Trip?.syncOfflineQueue?.();updateSyncUI();if(r?.synced)showToast(`網路已恢復，${r.synced} 筆離線行程操作已由同步轉接器處理（${r.mode||'備援'}）`);if(driverWorkspaceScope()){render();await refreshWorkspace();}});window.addEventListener('offline',()=>{updateSyncUI();if(currentView==='driver-home'||currentView==='driver-trips')render();});
 
 
 (() => {
@@ -7365,7 +7483,7 @@ async function bootstrapApplication(){
       if(typeof AppStateDatabase==='undefined'||typeof navigator==='undefined'||navigator.onLine===false||!Identity.currentUser())return;
       const lastSyncAt=store.state?.integration?.googleDatabaseLastSyncAt||store.state?.integration?.lastSyncAt||null;
       const lastSyncMs=lastSyncAt?Date.now()-new Date(lastSyncAt).getTime():Infinity;
-      if(Number.isFinite(lastSyncMs)&&lastSyncMs>=0&&lastSyncMs<120000)return;
+      if(!driverWorkspaceScope()&&Number.isFinite(lastSyncMs)&&lastSyncMs>=0&&lastSyncMs<120000)return;
       const result=await AppStateDatabase.loadAll({silent:true});
       if(!result?.ok){console.warn('[Bootstrap] authenticated Google database refresh failed',result?.error||result);return;}
       try{Benefit.migrate();}catch(error){console.warn('[Bootstrap] Benefit cloud normalization warning',error);}
