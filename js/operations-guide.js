@@ -1,5 +1,5 @@
-const sourceVersion = 'de7c0ba';
-const sourceUrl = 'https://github.com/viz963-1216/Kareocar/blob/de7c0ba3c4fe97012f853543318e53e5f3f1de36/CONTEXT.md#預約與排車';
+const sourceVersion = 'fea610b';
+const sourceUrl = 'https://github.com/viz963-1216/Kareocar/blob/fea610b51aefb9af391fac84b915e417f7e5e71f/CONTEXT.md#預約與排車';
 
 const guides = [
   {
@@ -9,13 +9,13 @@ const guides = [
   },
   {
     title: '需求池接案',
-    text: '經審核的接送機構可以從需求池承接一筆預約。已退回需求池的去程或回程，也可由協力機構承接。',
-    keywords: '需求池 接案 承接 協力機構'
+    text: '經審核的接送機構可以從需求池承接一筆預約，再安排接送。已承接且尚未排車的預約可退回需求池。',
+    keywords: '需求池 接案 承接 退回'
   },
   {
-    title: '來回預約與分段載送',
-    text: '需求者同意分段載送後，承接機構可將去程或回程退回需求池，讓其他接送機構接下該段。未同意時，由承接機構負責兩段。',
-    keywords: '來回 去程 回程 分段 退回 同意'
+    title: '來回預約的去程與回程',
+    text: '來回預約分成去程和回程。調度可分別排車，兩段可安排不同行程。',
+    keywords: '來回預約 去程 回程 排車'
   },
   {
     title: '排車與共乘',

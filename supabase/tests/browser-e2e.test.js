@@ -498,7 +498,7 @@ async function flowDriver(cdp, baseUrl, tokens) {
     const checkScope = await evaluate(page, `(async()=>{
       const url='/api/v2/state-load';
       const params=${J(new URLSearchParams({ workspace: 'driver', organizationId: ORG, date: trip.date }).toString())};
-      const foreign=${J(new URLSearchParams({ workspace: 'driver', organizationId: ORG_B, date: trip.date }).toString())};
+      const foreign=${J(new URLSearchParams({ workspace: 'driver', organizationId: 'ORG-REQ-001', date: trip.date }).toString())};
       const [scoped,full,forbidden]=await Promise.all([fetch(url+'?'+params),fetch(url),fetch(url+'?'+foreign)]);
       return {scopedBytes:new Blob([await scoped.text()]).size, fullBytes:new Blob([await full.text()]).size, forbidden:forbidden.status};
     })()`);
@@ -946,9 +946,9 @@ async function flowPublicSettings(cdp, baseUrl) {
     record(S, '我的帳戶顯示客服聯絡', supportShown);
     await clickRetry(after, '#openOperationsGuideBtn');
     await waitFor(after, "document.querySelector('#operationsGuideModal.open #operationsGuideResults a')", '操作指引與來源已載入');
-    await typeInto(after, '#operationsGuideInput', '分段載送');
-    record(S, '操作指引能搜尋分段載送並顯示版本來源', await evaluate(after,
-      "document.getElementById('operationsGuideResults').innerText.includes('來回預約與分段載送')&&document.querySelector('#operationsGuideResults a').href.includes('/CONTEXT.md')"));
+    await typeInto(after, '#operationsGuideInput', '來回預約');
+    record(S, '操作指引能搜尋來回預約並顯示版本來源', await evaluate(after,
+      "document.getElementById('operationsGuideResults').innerText.includes('來回預約的去程與回程')&&document.querySelector('#operationsGuideResults a').href.includes('/CONTEXT.md')"));
     await after.send('Page.navigate', { url: new URL('legal/privacy.html', baseUrl).href });
     let shown = true;
     try { await waitFor(after, `!!document.querySelector('[data-support-email] a[href=${J(`mailto:${email}`)}]')`, '隱私權政策顯示聯絡 Email', 8000); } catch (_) { shown = false; }
