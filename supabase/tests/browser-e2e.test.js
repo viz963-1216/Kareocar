@@ -477,6 +477,11 @@ async function flowDriver(cdp, baseUrl, tokens) {
     startAt: F.addMinutes(new Date().toISOString(), 10) });
   trip.date = new Date().toLocaleDateString('sv-SE');
   record(S, '（資料準備）調度員建立指派給司機的行程', (await apiMutate(tokens.dsp, [{ collection: 'trips', id: tripId, record: trip }])) === 200);
+  const otherDay = F.makeTrip({ id: 'TRP-E2E-DRV-OTHER-DAY', organizationId: ORG, driverId: DRIVER_ID, vehicleId: 'VEH-E2E-1',
+    startAt: F.addMinutes(new Date().toISOString(), 5 * 24 * 60) });
+  otherDay.date = dayOffset(5);
+  record(S, '（資料準備）同一司機另有其他日期的行程', (await apiMutate(tokens.dsp,
+    [{ collection: 'trips', id: otherDay.id, record: otherDay }])) === 200);
   const photo = path.join(ARTIFACT_DIR, 'proof.png');
   fs.writeFileSync(photo, Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAMAAWgmWQ0AAAAASUVORK5CYII=', 'base64'));
 
@@ -485,6 +490,19 @@ async function flowDriver(cdp, baseUrl, tokens) {
   try {
     await login(page, U.drv);
     await waitFor(page, stepButton('depart'), '「開始出發」按鈕');
+    const workspace = await latestStateLoad(page);
+    record(S, '司機登入只載入目前機構和當日獲派行程',
+      workspace.driverWorkspace?.organizationId === ORG && workspace.driverWorkspace.date === trip.date
+      && J((workspace.collections.trips || []).map(t => t.id)) === J([tripId])
+      && !workspace.pool && !workspace.collections.bookings && !workspace.collections.benefitAuthorizations);
+    const checkScope = await evaluate(page, `(async()=>{
+      const url='/api/v2/state-load';
+      const params=${J(new URLSearchParams({ workspace: 'driver', organizationId: ORG, date: trip.date }).toString())};
+      const foreign=${J(new URLSearchParams({ workspace: 'driver', organizationId: ORG_B, date: trip.date }).toString())};
+      const [scoped,full,forbidden]=await Promise.all([fetch(url+'?'+params),fetch(url),fetch(url+'?'+foreign)]);
+      return {scopedBytes:new Blob([await scoped.text()]).size, fullBytes:new Blob([await full.text()]).size, forbidden:forbidden.status};
+    })()`);
+    record(S, '同一司機所選營運日的回應小於完整狀態，跨機構請求被拒', checkScope.scopedBytes < checkScope.fullBytes && checkScope.forbidden === 403, J(checkScope));
     // 載入時補的歷史基準事件不是司機的操作，不能排進待上傳（以前會一直顯示「還有 2 筆操作等待上傳」）
     await sleep(1500);
     const phantom = await evaluate(page, "(document.querySelector('.offline-execution-banner')||{}).innerText||''");
@@ -567,6 +585,22 @@ async function flowDriver(cdp, baseUrl, tokens) {
     const pendingAfterReload = (await deviceRows(page, 'offlineQueue')).filter((x) => x.payload?.command && !['synced', 'rejected'].includes(x.status));
     record(S, '重新整理後同裝置照片仍可讀、沒有殘留待送指令', localAfterReload === true && pendingAfterReload.length === 0,
       `photo=${localAfterReload} pending=${pendingAfterReload.length}`);
+
+    await goView(page, 'driver-trips');
+    const beforeDateChange = page.stateLoads.length;
+    await evaluate(page, `(()=>{const input=document.getElementById('driverOperationDateInput');input.value=${J(otherDay.date)};input.dispatchEvent(new Event('change',{bubbles:true}));})()`);
+    const nextDay = await latestStateLoad(page, beforeDateChange);
+    record(S, '切換日期向伺服器查詢新營運日', nextDay?.driverWorkspace?.date === otherDay.date
+      && (nextDay?.collections.trips || []).some(trip => trip.id === otherDay.id),
+    J({ scope: nextDay?.driverWorkspace, trips: (nextDay?.collections.trips || []).map(trip => trip.id) }));
+    const previousAssignment = `!!document.querySelector('.trip-history-btn[data-trip=${J(otherDay.id)}]')`;
+    await waitFor(page, previousAssignment, '切換日期後顯示另一天的獲派行程');
+    const assigned = await row('trips', otherDay.id);
+    const changeStatus = await apiMutate(tokens.dsp, [{ collection: 'trips', id: otherDay.id,
+      record: { ...assigned.data, driverId: null }, expectedRevision: assigned.revision }]);
+    await evaluate(page, "Object.defineProperty(document,'visibilityState',{value:'visible',configurable:true});document.dispatchEvent(new Event('visibilitychange'))");
+    await waitFor(page, `!(${previousAssignment})&&document.getElementById('contentRoot').innerText.includes('尚無行程')`, '調度撤下司機指派後重新整理清單');
+    record(S, '切換日期會分開查詢，調度撤下指派後行程從司機清單移除', changeStatus === 200);
 
     const stateMutateTrips = page.requests.filter((r) => r.path === '/api/v2/state-mutate'
       && /"collection":"(trips|tripEvents|issues)"/.test(r.postData));
@@ -682,6 +716,11 @@ async function flowSchedule(cdp, baseUrl, tokens) {
     record(S, '預約與行程沒有另外經過 booking-write／trip-write',
       !page.requests.some((r) => ['/api/v2/booking-write', '/api/v2/trip-write'].includes(r.path) && r.postData.includes(id)));
     await waitFor(page, "!document.getElementById('createTripModal').classList.contains('open')", '建立行程視窗關閉');
+    await goView(page, 'dispatch-trips');
+    await clickRetry(page, `.trip-history-btn[data-trip=${J(tripId)}]`);
+    await clickRetry(page, `.linked-booking-history-btn[data-booking=${J(id)}]`);
+    await waitFor(page, "document.querySelector('#bookingHistoryModal.open')&&document.getElementById('bookingHistoryList').innerText.includes('已排車')", '顯示相關預約的排車歷程');
+    record(S, '調度員可從行程歷史開啟相關預約的排車歷程', true);
   } catch (e) {
     record(S, `流程中斷：${e.message}`, false);
     await screenshot(page, 'D-schedule');
@@ -898,8 +937,18 @@ async function flowPublicSettings(cdp, baseUrl) {
     await waitFor(after, "!document.getElementById('forgotPasswordModal').classList.contains('open')", '關閉忘記密碼視窗');
     await login(after, U.req);
     await goView(after, 'account');
-    record(S, '我的帳戶顯示客服聯絡', await evaluate(after,
-      `!!document.querySelector('#supportContactCard a[href=${J(line)}]')&&document.getElementById('supportContactCard').innerText.includes(${J(email)})`));
+    // 我的帳戶的客服卡片在設定載入後才畫出來：等到出現再判斷
+    let supportShown = true;
+    try {
+      await waitFor(after, `!!document.querySelector('#supportContactCard a[href=${J(line)}]')&&document.getElementById('supportContactCard').innerText.includes(${J(email)})`,
+        '我的帳戶顯示客服聯絡', 8000);
+    } catch (_) { supportShown = false; }
+    record(S, '我的帳戶顯示客服聯絡', supportShown);
+    await clickRetry(after, '#openOperationsGuideBtn');
+    await waitFor(after, "document.querySelector('#operationsGuideModal.open #operationsGuideResults a')", '操作指引與來源已載入');
+    await typeInto(after, '#operationsGuideInput', '分段載送');
+    record(S, '操作指引能搜尋分段載送並顯示版本來源', await evaluate(after,
+      "document.getElementById('operationsGuideResults').innerText.includes('來回預約與分段載送')&&document.querySelector('#operationsGuideResults a').href.includes('/CONTEXT.md')"));
     await after.send('Page.navigate', { url: new URL('legal/privacy.html', baseUrl).href });
     let shown = true;
     try { await waitFor(after, `!!document.querySelector('[data-support-email] a[href=${J(`mailto:${email}`)}]')`, '隱私權政策顯示聯絡 Email', 8000); } catch (_) { shown = false; }
